@@ -11,7 +11,7 @@ WAS SICH IN 4.5.27 GEAENDERT HAT
 
 1. Zugangsdaten im Authorization-Kopf, nicht in der Adresse. Bis 4.5.26
    bauten beide Programme http://<benutzer>:<kennwort>@<ip>:<port>/dev/sps/io/
-   (Hausregel CLAUDE.md 9: in der Kopfzeile statt in der Adresse).
+   (Hausregel Hausregeln 9: in der Kopfzeile statt in der Adresse).
 2. Klartextfelder. Bis 4.5.26 kamen Benutzer und Kennwort aus ADMIN/PASS
    der general.cfg und wurden noch einmal mit quote() kodiert. LoxBerry
    fuehrt dort wie in general.json ADMIN/PASS fuer Adressen kodiert und

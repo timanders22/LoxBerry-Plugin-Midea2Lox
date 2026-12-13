@@ -1168,7 +1168,7 @@ if ($mi_vb['tls'] === null) {
   <button data-role="none" class="sm-btn sm-b-aktion" type="submit" name="bez_speichern" value="1"><?php echo mi_t('UI.BEZ_SPEICHERN'); ?></button>
 </div>
 </form>
-<p class="sm-small"><?php echo mi_t('UI.GERAETE_DATEI'); ?>
+<p class="sm-small"><?php echo mi_t('UI.GERAETE_DATEI'); ?>&#32;
 <span class="sm-mono"><?php echo mi_e($mi_p['devices']); ?></span> <?php echo mi_t('UI.GERAETE_UEBERLEBT'); ?></p>
 <?php } ?>
 
@@ -2124,7 +2124,7 @@ if ($mi_lbliste !== '') {
 $mi_zeilen = mi_log_tail();
 ?>
 <h3><?php echo mi_te('UI.H_LOG_EIGEN'); ?></h3>
-<p class="sm-small"><?php echo mi_t('UI.LOG_RUECKFALL'); ?>
+<p class="sm-small"><?php echo mi_t('UI.LOG_RUECKFALL'); ?>&#32;
 <span class="sm-mono"><?php echo mi_e($mi_p['log']); ?></span></p>
 <?php if (!$mi_zeilen) { ?>
 <div class="sm-alert sm-info"><?php echo mi_t('UI.LOG_LEER'); ?></div>

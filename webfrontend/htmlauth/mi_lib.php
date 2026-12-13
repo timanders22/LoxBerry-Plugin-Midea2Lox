@@ -1776,7 +1776,7 @@ function mi_dienst($was)
      * Start ist kein Fehlschlag). Ohne diese Abfrage bekaeme die
      * Oberflaeche also eine 0 und meldete "Der Dienst wurde neu
      * gestartet", obwohl nichts gestartet wurde - eine Behauptung ohne
-     * Wirkung (CLAUDE.md Abschnitt 2). "stop" bleibt erlaubt: anhalten
+     * Wirkung (Hausregeln Abschnitt 2). "stop" bleibt erlaubt: anhalten
      * geht immer. */
     if ($was !== 'stop' && mi_upgrade_laeuft()) {
         return 'aktualisierung';

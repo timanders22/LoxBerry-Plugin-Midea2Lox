@@ -125,7 +125,7 @@ function mi_pruefungen($cfg)
                       : mi_e(mi_t('UI.GESTOPPT')));
 
     /* Zwei Zeilen zu den beiden Fragen, die daemon/daemon seit 4.5.7 vor
-     * jedem Start stellt (CLAUDE.md Abschnitt 6: zu jeder Regel gehoert das
+     * jedem Start stellt (Hausregeln Abschnitt 6: zu jeder Regel gehoert das
      * Werkzeug, das sie findet). Beide sind Auskunft, kein Urteil: ein
      * bewusst angehaltener Dienst ist kein Fehler, eine laufende
      * Aktualisierung auch nicht - deshalb ein Strich und kein Kreuz. */

@@ -299,6 +299,10 @@
  *   - Nichts davon wird von einer bestehenden Funktion gerufen: eine Linie, die die neuen Funktionen nicht ruft, laeuft
  *     byte- und verhaltensgleich mit 1.4.3. Wer sie ruft, prueft function_exists('ansage_block_pruefen').
  *
+ * 1.5.1 (13.12.2026, Beitrag von Liver64, AWM-Abfuhr PR #4): Ist Sonos4Lox installiert und sind Zonen eingerichtet, bietet
+ *   das Formular die Sonos-Zone (Ziel 1 und weitere Ziele) als Auswahl aus den Schluesseln von sonoszonen an; sonst bleibt das
+ *   Freitextfeld. Ein gespeicherter Name, den Sonos4Lox nicht mehr kennt, bleibt waehlbar. Neuer Text P_SONOS_ZONE_WAEHLEN.
+ *
  * 1.5.0 (22.11.2026, Entscheidung des Hausherrn 22.11.: Nachtruhe am Wochenende), nur ergaenzend:
  *   - An Nicht-Schultagen (Samstag, Sonntag, Feiertag, Ferien) darf die Nachtruhe spaeter enden. Neuer Schluessel 'bis_frei'
  *     in den Regeln ('frei' wie haus/kalender/heute/frei): '' (ab Werk) = die Vorgabe aus dem Plugin Ferien und Feiertage,
@@ -338,7 +342,7 @@ if (PHP_SAPI !== 'cli') {
 
 if (!defined('ANSAGE_FASSUNG')) {
 
-define('ANSAGE_FASSUNG', '1.5.0');
+define('ANSAGE_FASSUNG', '1.5.1');
 
 /** Ab dieser Fassung nimmt das Plugin Dashboard Ansagen an (seit 1.4.0). */
 define('ANSAGE_TAFEL_MIN', '0.9.40');
@@ -1090,6 +1094,32 @@ function ansage_sonos_zonen($home = null)
     if ($h === '') { return null; }
     $f = $h . '/config/plugins/' . ansage_plugin_ordner('sonos4lox', $home) . '/s4lox_config.json';
     return ansage_sonos_zonen_aus(ansage_json_datei($f));
+}
+
+/** Die fuer Auswahlfelder brauchbaren Zonen: nur bei installiertem Sonos4Lox und vorhandenen Zonen. */
+function ansage_sonos_zonen_fuer_formular($home = null)
+{
+    if (ansage_plugin_da('sonos4lox', $home) !== true) { return null; }
+    $zonen = ansage_sonos_zonen($home);
+    return is_array($zonen) && count($zonen) > 0 ? $zonen : null;
+}
+
+/** Optionsliste fuer ein Sonos4Lox-Auswahlfeld; ein nicht mehr vorhandener gespeicherter Wert bleibt erhalten. */
+function ansage_sonos_zonen_optionen(array $zonen, $wert, $platzhalter = '- Zone waehlen -')
+{
+    $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); };
+    $wert = (string) $wert;
+    $gefunden = ($wert === '');
+    $o = '<option value="">' . $e($platzhalter) . '</option>';
+    foreach ($zonen as $zone) {
+        $zone = (string) $zone;
+        if ($zone === $wert) { $gefunden = true; }
+        $o .= '<option value="' . $e($zone) . '"' . ($zone === $wert ? ' selected' : '') . '>' . $e($zone) . '</option>';
+    }
+    if (!$gefunden) {
+        $o .= '<option value="' . $e($wert) . '" selected>' . $e($wert) . '</option>';
+    }
+    return $o;
 }
 
 /**
@@ -2483,6 +2513,8 @@ function ansage_formular_html(array $tts, array $h = array(), array $k = array()
     $n = ansage_feldnamen($h);
     $modi = (isset($h['modi']) && is_array($h['modi'])) ? $h['modi'] : ansage_modi();
     $mit_zielen = !empty($h['ziele']);      // seit 1.2.0: Tabelle der weiteren Ziele (Linie bietet sie an)
+    $sonos_zonen = ansage_sonos_zonen_fuer_formular(ansage_k_home($k));
+    $sprach_arten = array_values(array_filter(ansage_ziel_arten($modi), 'ansage_ziel_hat_sprache'));
     $o = array();
     $gewaehlt = (string) call_user_func($w, $n['mode'], $tts['mode']);
     $o[] = '<div class="sm-feld">';
@@ -2553,9 +2585,19 @@ function ansage_formular_html(array $tts, array $h = array(), array $k = array()
     }
     $o[] = '<div id="ansage_sonos">';
     $o[] = '<div class="sm-hinweis">' . $e($t('SONOS_HINWEIS')) . '</div>';
-    $o = array_merge($o,
-        $feld('sonos_zone', 'text', 'L_SONOS_ZONE', ' maxlength="200"', 'SONOS_ZONE_HINWEIS'),
-        $feld('sonos_laut', 'number', 'L_SONOS_LAUT', ' min="1" max="100"', 'SONOS_LAUT_HINWEIS'));
+    if (is_array($sonos_zonen)) {
+        $zone_wert = (string) call_user_func($w, $n['sonos_zone'], $tts['sonos_zone']);
+        $o[] = '<div class="sm-feld">';
+        $o[] = '    <label for="ansage_sonos_zone">' . $e($t('L_SONOS_ZONE')) . '</label>';
+        $o[] = '    <select data-role="none" id="ansage_sonos_zone" name="' . $e($n['sonos_zone']) . '"' . call_user_func($m, $n['sonos_zone']) . '>';
+        $o[] = '        ' . ansage_sonos_zonen_optionen($sonos_zonen, $zone_wert, $t('P_SONOS_ZONE_WAEHLEN'));
+        $o[] = '    </select>';
+        $o[] = '    <div class="sm-hilfe">' . $e($t('SONOS_ZONE_HINWEIS')) . '</div>';
+        $o[] = '</div>';
+    } else {
+        $o = array_merge($o, $feld('sonos_zone', 'text', 'L_SONOS_ZONE', ' maxlength="200"', 'SONOS_ZONE_HINWEIS'));
+    }
+    $o = array_merge($o, $feld('sonos_laut', 'number', 'L_SONOS_LAUT', ' min="1" max="100"', 'SONOS_LAUT_HINWEIS'));
     $o[] = '</div>';
     // SonoX (seit 1.1.4) nur, wenn die Linie die Art anbietet - sonst bleibt der Block wie in 1.1.3.
     $mit_sonox = in_array('sonox', $modi, true);
@@ -2574,6 +2616,51 @@ function ansage_formular_html(array $tts, array $h = array(), array $k = array()
     if ($mit_zielen) { $o = array_merge($o, ansage_ziele_html($tts, $h, $k)); }
     $o[] = '<script>';
     $o[] = 'function ansageUmschalten() {';
+    if ($mit_zielen) {
+        $o[] = '    var zielarten = document.querySelectorAll(\'select.ansage_ziel_art\');';
+        $o[] = '    for (var zi = 0; zi < zielarten.length; zi++) {';
+        $o[] = '        var zeile = zielarten[zi].parentNode.parentNode;';
+        $o[] = '        var art = zielarten[zi].value;';
+        $o[] = '        var istSonos = art === \'sonos4lox\';';
+        $o[] = '        var sprachart = ' . json_encode($sprach_arten) . '.indexOf(art) >= 0;';
+        $o[] = '        var spracheSperren = art !== \'\' && !sprachart;';
+        $o[] = '        var sprache = zeile.children[5].querySelector(\'input.ansage_ziel_sprache\');';
+        $o[] = '        if (sprache) {';
+        $o[] = '            if (spracheSperren && !sprache.disabled) { sprache.setAttribute(\'data-vor-sperre\', sprache.value); sprache.value = \'\'; }';
+        $o[] = '            if (!spracheSperren && sprache.disabled && sprache.hasAttribute(\'data-vor-sperre\')) {';
+        $o[] = '                sprache.value = sprache.getAttribute(\'data-vor-sperre\'); sprache.removeAttribute(\'data-vor-sperre\');';
+        $o[] = '            }';
+        $o[] = '            sprache.disabled = spracheSperren;';
+        $o[] = '            var ph = spracheSperren ? sprache.getAttribute(\'data-ansage-ph-geraet\') : (art === \'sonox\' ? sprache.getAttribute(\'data-ansage-ph-sonox\') : sprache.getAttribute(\'data-ansage-ph-standard\'));';
+        $o[] = '            if (ph) { sprache.placeholder = ph; sprache.title = ph; }';
+        $o[] = '        }';
+        $o[] = '        var zelle = zeile.children[3];';
+        $o[] = '        var freitext = zelle.querySelector(\'input[data-ansage-ziel-wo]\');';
+        $o[] = '        var sonoszone = zelle.querySelector(\'select[data-ansage-sonos-zone]\');';
+        $o[] = '        if (!freitext || !sonoszone) { continue; }';
+        $o[] = '        if (istSonos && sonoszone.disabled) {';
+        $o[] = '            var alteOptionen = sonoszone.querySelectorAll(\'option[data-ansage-alt]\');';
+        $o[] = '            for (var ai = alteOptionen.length - 1; ai >= 0; ai--) { alteOptionen[ai].parentNode.removeChild(alteOptionen[ai]); }';
+        $o[] = '            var gefunden = false;';
+        $o[] = '            for (var zo = 0; zo < sonoszone.options.length; zo++) {';
+        $o[] = '                if (sonoszone.options[zo].value === freitext.value) { gefunden = true; break; }';
+        $o[] = '            }';
+        $o[] = '            if (freitext.value !== \'\' && !gefunden) {';
+        $o[] = '                var alt = document.createElement(\'option\');';
+        $o[] = '                alt.value = freitext.value; alt.textContent = freitext.value;';
+        $o[] = '                alt.setAttribute(\'data-ansage-alt\', \'1\');';
+        $o[] = '                sonoszone.appendChild(alt);';
+        $o[] = '            }';
+        $o[] = '            sonoszone.value = freitext.value;';
+        $o[] = '            freitext.disabled = true; freitext.style.display = \'none\';';
+        $o[] = '            sonoszone.disabled = false; sonoszone.style.display = \'\';';
+        $o[] = '        } else if (!istSonos && !sonoszone.disabled) {';
+        $o[] = '            freitext.value = sonoszone.value;';
+        $o[] = '            sonoszone.disabled = true; sonoszone.style.display = \'none\';';
+        $o[] = '            freitext.disabled = false; freitext.style.display = \'\';';
+        $o[] = '        }';
+        $o[] = '    }';
+    }
     $o[] = '    var m = document.getElementById(\'ansage_mode\').value;';
     $o[] = '    var zeigen = function (id, an) { var x = document.getElementById(id);';
     $o[] = '        if (x) { x.style.display = (an || x.querySelector(\'.sm-beanstandet\')) ? \'\' : \'none\'; } };';
@@ -2742,7 +2829,7 @@ function ansage_sprachschluessel()
                'K_HTTP_KEIN_HTTP', 'K_HTTP_ABGEWIESEN', 'K_HTTP_NAME', 'K_HTTP_ZEIT', 'K_HTTP_OHNE_ANTWORT', 'K_HTTP_NETZ',
                'K_HTTP_ZUGANG', 'K_HTTP_404', 'K_HTTP_429', 'K_HTTP_GEGENSEITE', 'K_HTTP_STATUS', 'K_HTTP_WEITERLEITUNG',
                // seit 1.1.0
-               'K_TTS_VORLAGE_BENUTZER', 'SONOS_HINWEIS', 'L_SONOS_ZONE', 'SONOS_ZONE_HINWEIS', 'L_SONOS_LAUT',
+               'K_TTS_VORLAGE_BENUTZER', 'SONOS_HINWEIS', 'L_SONOS_ZONE', 'P_SONOS_ZONE_WAEHLEN', 'SONOS_ZONE_HINWEIS', 'L_SONOS_LAUT',
                'SONOS_LAUT_HINWEIS', 'M_SONOS_ZONE', 'M_SONOS_LAUT', 'M_SONOS_OHNE_ZONE', 'T_SONOS', 'K_TTS_SONOS_ZONE',
                'K_SONOS_KEINE_ZONE', 'K_SONOS_FEHLT', 'K_SONOS_ZEIT_UNKLAR',
                // seit 1.1.2
@@ -3799,6 +3886,38 @@ function ansage_selbsttest()
         // Zonenschluessel: nur die Schluessel von sonoszonen
         file_put_contents($cf, '{"TTS":{"apikey":"GEHEIM123"},"sonoszonen":{"kueche":["RINCON_1","x"],"wohnzimmer":["RINCON_2"],"<b>":[]}}');
         $pruef('114 zonen nur schluessel', ansage_sonos_zonen($wb), array('kueche', 'wohnzimmer', '<b>'));
+        // 1.5.1: Auswahl der Zonen im Formular
+        $pruef('160 zonen fuer formular', ansage_sonos_zonen_fuer_formular($wb), array('kueche', 'wohnzimmer', '<b>'));
+        $o160 = ansage_sonos_zonen_optionen(array('kueche', '<b>'), 'kueche', 'P<');
+        $pruef('160 optionen', array(strpos($o160, '<option value="">P&lt;</option>') === 0,
+                                     strpos($o160, '<option value="kueche" selected>kueche</option>') !== false,
+                                     strpos($o160, '<option value="&lt;b&gt;">&lt;b&gt;</option>') !== false, strpos($o160, '<b>'),
+                                     substr_count($o160, 'selected')), array(true, true, true, false, 1));
+        $o160 = ansage_sonos_zonen_optionen(array('kueche'), 'bad"x', 'P');
+        $pruef('160 alter wert bleibt', array(strpos($o160, '<option value="bad&quot;x" selected>bad&quot;x</option>') !== false,
+                                              substr_count($o160, '<option')), array(true, 3));
+        $o160 = ansage_sonos_zonen_optionen(array('kueche'), '', 'P');
+        $pruef('160 leerer wert', array(substr_count($o160, 'selected'), substr_count($o160, '<option')), array(0, 2));
+        $h160 = ansage_formular_html(array('mode' => 'sonos4lox', 'sonos_zone' => 'kueche') + $tts, array(), $kw);
+        $pruef('160 html auswahl', array(strpos($h160, '<select data-role="none" id="ansage_sonos_zone"') !== false,
+                                         strpos($h160, '<option value="kueche" selected>kueche</option>') !== false,
+                                         substr_count($h160, '<div') === substr_count($h160, '</div>')), array(true, true, true));
+        $z160 = array('ziele' => array(array('art' => 'sonos4lox', 'wo' => 'wohnzimmer', 'laut' => -1, 'sprache' => '', 'ein' => 1),
+                                       array('art' => 'musicserver', 'wo' => 'Bad', 'laut' => -1, 'sprache' => 'de', 'ein' => 1)));
+        $h160 = ansage_formular_html($z160 + $tts, array('ziele' => true), $kw);
+        $pruef('160 html ziele', array(substr_count($h160, 'data-ansage-sonos-zone="1"'),
+                                       strpos($h160, '<option value="wohnzimmer" selected>wohnzimmer</option>') !== false,
+                                       strpos($h160, 'var sprachart = ["') !== false, strpos($h160, "art === 'musicserver' ||")),
+               array(substr_count($h160, 'class="ansage_ziel_art"'), true, true, false));
+        $sa160 = array_values(array_filter(ansage_ziel_arten(), 'ansage_ziel_hat_sprache'));
+        $pruef('160 sprachart aus php', array(in_array('musicserver', $sa160, true), in_array('sonos4lox', $sa160, true),
+                                              in_array('alexang', $sa160, true)), array(true, false, false));
+        file_put_contents($db, '{"plugins":{"b":{"name":"SonoX","folder":"sonox"}}}');
+        $h160 = ansage_formular_html(array('mode' => 'sonos4lox', 'sonos_zone' => 'kueche') + $tts, array(), $kw);
+        $pruef('160 ohne sonos4lox freitext', array(ansage_sonos_zonen_fuer_formular($wb), strpos($h160, '<select data-role="none" id="ansage_sonos_zone"'),
+                                                   strpos($h160, 'data-ansage-sonos-zone')), array(null, false, false));
+        file_put_contents($db, $pdb_alle);
+        $pruef('160 fassung', version_compare(ANSAGE_FASSUNG, '1.5.1', '>='), true);
         $kt2 = array('t' => function ($s) {
             $d = array('ANSAGE.T_SONOS' => 'an %s', 'ANSAGE.T_SONOS_ZONE_OK' => 'bekannt (%s)', 'ANSAGE.T_SONOS_ZONEN' => 'Zonen: %s',
                        'ANSAGE.T_SONOS_ZONE_VORSCHLAG' => 'heisst %s', 'ANSAGE.K_SONOS_ZONE_UNBEKANNT' => 'unbekannt');
@@ -4129,7 +4248,7 @@ function ansage_selbsttest()
                                  array('ziele' => true, 'm' => function ($n) { return $n === 'tts_ziel_sprache[3]' ? ' class="X"' : ''; }));
     $pruef('120n html sprachfeld offen', array(strpos($html, 'name="tts_ziel_sprache[2]" value="en-gb" placeholder="ANSAGE.P_ZIEL_SPRACHE_SONOX"') !== false,
                                                strpos($html, 'name="tts_ziel_sprache[3]" value="fr" placeholder="ANSAGE.P_ZIEL_SPRACHE" title="ANSAGE.P_ZIEL_SPRACHE" class="X">') !== false,
-                                               strpos($html, 'disabled')), array(true, true, false));
+                                               preg_match('/<(input|select)[^>]*\sdisabled[\s>]/', $html)), array(true, true, 0));
     $p9 = $p6;
     $p9['tts_ziel_art'][4] = 'zzz';
     $p9['tts_ziel_sprache'][4] = 'de';
@@ -6204,6 +6323,7 @@ function ansage_ziele_html(array $tts, array $h, array $k)
     $modi = (isset($h['modi']) && is_array($h['modi'])) ? $h['modi'] : ansage_modi();
     $arten = ansage_ziel_arten($modi);
     $post = (isset($h['ziele_post']) && is_array($h['ziele_post'])) ? $h['ziele_post'] : null;
+    $sonos_zonen = ansage_sonos_zonen_fuer_formular(ansage_k_home($k));
     $liste = (isset($tts['ziele']) && is_array($tts['ziele'])) ? array_values($tts['ziele']) : array();
     $zeilen = min(ANSAGE_ZIELE_MAX - 1, count($liste) + 1);
     if ($post !== null) {
@@ -6235,12 +6355,14 @@ function ansage_ziele_html(array $tts, array $h, array $k)
          * der gespeicherten bzw. eingetippten Art; nach einem Artwechsel beim naechsten Laden), sonst nennt der Platzhalter
          * die zulaessige Form. Ein gesperrtes Feld schickt der Browser nicht. */
         $za = (string) $z['art'];
+        $sp_daten = ' data-ansage-ph-geraet="' . $e($t('P_ZIEL_SPRACHE_GERAET')) . '" data-ansage-ph-standard="' . $e($t('P_ZIEL_SPRACHE'))
+                  . '" data-ansage-ph-sonox="' . $e($t('P_ZIEL_SPRACHE_SONOX')) . '"';
         if (in_array($za, $arten, true) && !ansage_ziel_hat_sprache($za)) {
-            $sp_feld = '<input data-role="none" type="text" maxlength="5" class="ansage_ziel_sprache" name="' . $e($fn('ziel_sprache'))
+            $sp_feld = '<input data-role="none" type="text" maxlength="5" class="ansage_ziel_sprache"' . $sp_daten . ' name="' . $e($fn('ziel_sprache'))
                      . '" value="" disabled placeholder="' . $e($t('P_ZIEL_SPRACHE_GERAET')) . '" title="' . $e($t('P_ZIEL_SPRACHE_GERAET')) . '">';
         } else {
             $ph = ($za === 'sonox') ? $t('P_ZIEL_SPRACHE_SONOX') : $t('P_ZIEL_SPRACHE');
-            $sp_feld = '<input data-role="none" type="text" maxlength="5" class="ansage_ziel_sprache" name="' . $e($fn('ziel_sprache'))
+            $sp_feld = '<input data-role="none" type="text" maxlength="5" class="ansage_ziel_sprache"' . $sp_daten . ' name="' . $e($fn('ziel_sprache'))
                      . '" value="' . $e((string) $z['sprache']) . '" placeholder="' . $e($ph) . '" title="' . $e($ph) . '"'
                      . call_user_func($m, $fn('ziel_sprache')) . '>';
         }
@@ -6250,12 +6372,21 @@ function ansage_ziele_html(array $tts, array $h, array $k)
             $sel .= '<option value="' . $e($a) . '"' . ((string) $z['art'] === $a ? ' selected' : '') . '>' . $e($t('O_' . strtoupper($a))) . '</option>';
         }
         $sel .= '</select>';
+        $wo_wert = (string) $z['wo'];
+        $wo_mark = call_user_func($m, $fn('ziel_wo'));
+        $wo_ist_sonos = is_array($sonos_zonen) && (string) $z['art'] === 'sonos4lox';
+        $wo_feld = '<input data-role="none" type="text" data-ansage-ziel-wo="1" onchange="ansageUmschalten()" maxlength="200" name="' . $e($fn('ziel_wo'))
+                 . '" value="' . $e($wo_wert) . '"' . ($wo_ist_sonos ? ' disabled style="display:none"' : '') . $wo_mark . '>';
+        if (is_array($sonos_zonen)) {
+            $wo_feld .= '<select data-role="none" data-ansage-sonos-zone="1" onchange="ansageUmschalten()" name="' . $e($fn('ziel_wo')) . '"'
+                     . (!$wo_ist_sonos ? ' disabled style="display:none"' : '') . $wo_mark . '>'
+                     . ansage_sonos_zonen_optionen($sonos_zonen, $wo_wert, $t('P_SONOS_ZONE_WAEHLEN')) . '</select>';
+        }
         $o[] = '    <tr><td>' . (int) $nr . '</td>'
              . '<td><input data-role="none" type="checkbox" name="' . $e($fn('ziel_ein')) . '" value="1"' . (((int) $z['ein'] === 1) ? ' checked' : '')
              . call_user_func($m, $fn('ziel_ein')) . '></td>'
              . '<td>' . $sel . '</td>'
-             . '<td><input data-role="none" type="text" maxlength="200" name="' . $e($fn('ziel_wo')) . '" value="' . $e((string) $z['wo']) . '"'
-             . call_user_func($m, $fn('ziel_wo')) . '></td>'
+             . '<td>' . $wo_feld . '</td>'
              . '<td><input data-role="none" type="number" min="1" max="100" name="' . $e($fn('ziel_laut')) . '" value="' . $e($laut) . '"'
              . call_user_func($m, $fn('ziel_laut')) . '></td>'
              . '<td>' . $sp_feld . '</td>'
