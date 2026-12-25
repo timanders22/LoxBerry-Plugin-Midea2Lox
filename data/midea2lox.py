@@ -2098,6 +2098,30 @@ def vk_stand_schreiben(stand):
         _LOGGER.debug("Vorkuehlstand nicht schreibbar: %s", fehler)
 
 
+_WERTE_STAND = {}
+WERTE_SCHAUBILD = ('power_state', 'target_temperature', 'indoor_temperature', 'outdoor_temperature',
+                   'operational_mode', 'fan_speed', 'indoor_humidity', 'real_time_power_usage')
+
+
+def werte_stand_schreiben(geraet_id, online, paare):
+    """data/.../werte.json fuer den Reiter Schaubild - unteilbar wie lebenszeichen.json."""
+    e = {'ts': int(time.time()), 'online': 1 if online else 0}
+    for thema, wert in paare:
+        name = thema.split('/', 1)[-1]
+        if name in WERTE_SCHAUBILD:
+            e[name] = wert
+    _WERTE_STAND[str(geraet_id)] = e
+    try:
+        os.makedirs(data_path, exist_ok=True)
+        ziel = os.path.join(data_path, 'werte.json')
+        tmp = ziel + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump({'ts': e['ts'], 'geraete': _WERTE_STAND}, f)
+        os.replace(tmp, ziel)
+    except OSError as fehler:
+        _LOGGER.debug("Wertestand nicht schreibbar: %s", fehler)
+
+
 async def vorkuehlen_schleife():
     """Der Takt des Vorkuehlens (10 s). Gespraeche mit dem Geraet nur beim Einschalten,
     Ausschalten und waehrend eines Laufs alle VK_ABFRAGE Sekunden (Handerkennung)."""
@@ -3106,6 +3130,7 @@ async def send_to_loxone(device, support_mode):
     if not online:
         # Der Offline-Weg baut sein EINES Thema selbst, statt in eine Liste
         # zu greifen, die es vielleicht gar nicht gibt.
+        werte_stand_schreiben(geraet_id, False, ())
         await veroeffentlichen([('%s/online' % geraet_id, '0')], support_mode)
         _LOGGER.info("Device is Offline! Status fuer Midea.%s gesendet.", geraet_id)
         return
@@ -3185,6 +3210,7 @@ async def send_to_loxone(device, support_mode):
         _LOGGER.error("Kein einziger Wert von Midea.%s lesbar - nichts gesendet.", geraet_id)
         return
 
+    werte_stand_schreiben(geraet_id, True, paare)
     await veroeffentlichen(paare, support_mode)
     _LOGGER.info("Device is Online! %d Werte fuer Midea.%s gesendet.", len(paare), geraet_id)
 
@@ -3297,7 +3323,7 @@ async def veroeffentlichen(paare, support_mode=0):
             name = (MQTT_PRAEFIX + '_' + thema).replace('/', '_')
         # Ohne Zeitgrenze stuende der Dienst, solange der Miniserver haengt: LOX_TIMEOUT.
         code, fehler, umgeleitet = await _im_faden(
-            lambda: mi_miniserver.senden(LOX_MS, LOX_TLS, name, wert, LOX_TIMEOUT, 'Midea2Lox'))
+            lambda: mi_miniserver.senden(LOX_MS, LOX_TLS, name, wert, LOX_TIMEOUT, 'Midea2Lox', _LOGGER))
         _MS_LAGE['umleitung'] = 1 if umgeleitet else 0
         if umgeleitet:
             if not _MS_LAGE['gemeldet']:

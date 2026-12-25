@@ -4,7 +4,9 @@ require_once __DIR__ . '/meldung.php';     // Statusmeldungen an SignalBot (seit
 /* 4.5.28: das gemeinsame Sicherungsmodul ("Einstellungen sichern" und "Einstellungen zurueckspielen"), byte-gleiche
  * Abschrift der Stammfassung Werkzeuge/gemeinsam/sicherung.php; liegt neben dieser Datei. */
 require_once __DIR__ . '/sicherung.php';
+require_once __DIR__ . '/schaubild.php';
 require_once __DIR__ . '/haus_bereiche.php';     // gemeinsame Bereiche unter haus/ (seit 4.5.34, Regeln/07)
+require_once __DIR__ . '/ms_tls.php';
 /**
  * Midea2Lox - gemeinsame Funktionen der Oberflaeche
  *
@@ -189,6 +191,7 @@ function mi_paths()
         'anwesenheit' => $home . '/data/plugins/' . $ordner . '/anwesenheit.json',
         // 4.5.22: der Stand von "Mit Sonnenstrom vorkuehlen" und die Feldtabelle des Dienstes.
         'vorkuehlen' => $home . '/data/plugins/' . $ordner . '/vorkuehlen.json',
+        'werte'     => $home . '/data/plugins/' . $ordner . '/werte.json',
         'vk_py'      => $home . '/data/plugins/' . $ordner . '/mi_vorkuehlen.py',
         'bin'     => $home . '/bin/plugins/' . $ordner,
         'venv'    => $home . '/bin/plugins/' . $ordner . '/venv/bin/python3',
@@ -500,16 +503,18 @@ function mi_vorgaben()
          * 1.3.41): Verbindung des HTTP-Wegs zum Miniserver - 'auto' (wie LoxBerry), '0', '1'. Neuer Schluessel
          * HINTEN, auch in config/midea2lox.cfg (M23). Fehlt er in einer bestehenden Datei, gilt im Dienst 'auto'. */
         'tls'                     => 'auto',
+        'schaubild_takt'          => (string) schaubild_vorgaben()['takt'],
+        'schaubild_steuern'       => (string) schaubild_vorgaben()['steuern'],
     );
 }
 
 /**
- * Ist tls ein erlaubter Wert? Nur genau 'auto', '0' und '1' (4.5.27, G1) - dieselbe Regel wie
+ * Ist tls ein erlaubter Wert? Nur genau 'auto', '0', '1' und '2' (4.5.27, G1) - dieselbe Regel wie
  * verbindungsart() in data/mi_miniserver.py.
  */
 function mi_wert_tls($w)
 {
-    return is_string($w) && in_array($w, array('auto', '0', '1'), true);
+    return is_string($w) && in_array($w, array('auto', '0', '1', '2'), true);
 }
 
 /** Ein Port: 1 bis 65535 in Ziffern, sonst der Ersatz (wie _port_aus() in data/mi_miniserver.py). */
@@ -527,7 +532,7 @@ function mi_ms_port($roh, $ersatz)
  * BLE-Scanner 1.3.41). Was der LoxBerry sagt, steht in general.json unter Miniserver.<nr> (die general.cfg
  * kennt Porthttps, Preferhttps und Transport nicht, gemessen am Geraet 12.11.2026). $wahl ist der Wert der
  * Einstellung tls, wie er in der Konfiguration steht.
- * Rueckgabe: wahl, gelesen (general.json mit diesem Miniserver), lb_https, tls (null bei ungueltiger Wahl),
+ * Rueckgabe: wahl, gelesen (general.json mit diesem Miniserver), adresse, lb_https, tls (null bei ungueltiger Wahl),
  * port, widerspruch (tls '0', der LoxBerry sagt aber https).
  */
 function mi_ms_verbindung($abschnitt, $wahl)
@@ -542,12 +547,13 @@ function mi_ms_verbindung($abschnitt, $wahl)
     $pref = isset($ms['Preferhttps']) ? $ms['Preferhttps'] : null;
     $lb_https = ($pref === true || (is_scalar($pref) && !is_bool($pref) && trim((string) $pref) === '1'))
         || (isset($ms['Transport']) && is_string($ms['Transport']) && strtolower(trim($ms['Transport'])) === 'https');
-    $aus = array('wahl' => $wahl, 'gelesen' => (bool) $ms, 'lb_https' => $lb_https, 'tls' => null,
+    $ip = isset($ms['Ipaddress']) && is_string($ms['Ipaddress']) ? trim($ms['Ipaddress']) : '';
+    $aus = array('wahl' => $wahl, 'gelesen' => (bool) $ms, 'adresse' => $ip, 'lb_https' => $lb_https, 'tls' => null,
                  'port' => mi_ms_port(isset($ms['Port']) ? $ms['Port'] : null, 80), 'widerspruch' => false);
     if (!mi_wert_tls($wahl)) {
         return $aus;
     }
-    $aus['tls'] = $wahl === 'auto' ? $lb_https : ($wahl === '1');
+    $aus['tls'] = $wahl === 'auto' ? $lb_https : ($wahl === '1' || $wahl === '2');
     if ($aus['tls']) {
         $aus['port'] = mi_ms_port(isset($ms['Porthttps']) ? $ms['Porthttps'] : null, 443);
     }
@@ -919,15 +925,15 @@ function mi_wert_pruefen($schluessel, $wert)
             return (preg_match('/^[1-9][0-9]{0,4}$/', $w) && (int) $w <= 65535) ? ''
                  : mi_t('UI.PRUEF_UDP_PORT');
         case 'maxConnectionLifetime':
-            return (ctype_digit($w) && (int) $w >= 10 && (int) $w <= 3600) ? ''
+            return (preg_match('/^[0-9]+\z/', $w) === 1 && (int) $w >= 10 && (int) $w <= 3600) ? ''
                  : mi_t('UI.PRUEF_LEBENSDAUER');
         case 'lox_timeout':
-            return (ctype_digit($w) && (int) $w >= 1 && (int) $w <= 60) ? ''
+            return (preg_match('/^[0-9]+\z/', $w) === 1 && (int) $w >= 1 && (int) $w <= 60) ? ''
                  : mi_t('UI.PRUEF_TIMEOUT');
         case 'abfragetakt':
             // 0 heisst aus. Untergrenze 30 s, damit niemand versehentlich
             // jede Sekunde an das Klimageraet klopft.
-            if (!ctype_digit($w)) { return mi_t('UI.PRUEF_TAKT'); }
+            if (!preg_match('/^[0-9]+\z/', $w)) { return mi_t('UI.PRUEF_TAKT'); }
             $n = (int) $w;
             return ($n === 0 || ($n >= 30 && $n <= 86400)) ? ''
                  : mi_t('UI.PRUEF_TAKT');
@@ -962,24 +968,24 @@ function mi_wert_pruefen($schluessel, $wert)
             return preg_match('/^[A-Za-z0-9_.\-]{1,48}(\/[A-Za-z0-9_.\-]{1,48}){0,7}$/', $w)
                  ? '' : mi_t('UI.PRUEF_ABOTHEMA');
         case 'auto_pv_ab':
-            return (ctype_digit($w) && (int) $w >= 0 && (int) $w <= 100000) ? ''
+            return (preg_match('/^[0-9]+\z/', $w) === 1 && (int) $w >= 0 && (int) $w <= 100000) ? ''
                  : mi_t('UI.PRUEF_PV_AB');
         case 'auto_verschiebung':
             // In Zehntelkelvin: 0 bis 100 sind 0,0 bis 10,0 K.
-            return (ctype_digit($w) && (int) $w >= 0 && (int) $w <= 100) ? ''
+            return (preg_match('/^[0-9]+\z/', $w) === 1 && (int) $w >= 0 && (int) $w <= 100) ? ''
                  : mi_t('UI.PRUEF_VERSCHIEBUNG');
         case 'auto_soll_min':
         case 'auto_soll_max':
-            return (ctype_digit($w) && (int) $w >= 5 && (int) $w <= 35) ? ''
+            return (preg_match('/^[0-9]+\z/', $w) === 1 && (int) $w >= 5 && (int) $w <= 35) ? ''
                  : mi_t('UI.PRUEF_SOLLGRENZE');
         case 'auto_max_alter':
-            return (ctype_digit($w) && (int) $w >= 60 && (int) $w <= 86400) ? ''
+            return (preg_match('/^[0-9]+\z/', $w) === 1 && (int) $w >= 60 && (int) $w <= 86400) ? ''
                  : mi_t('UI.PRUEF_MAX_ALTER');
         case 'auto_sperrzeit':
-            return (ctype_digit($w) && (int) $w >= 0 && (int) $w <= 1440) ? ''
+            return (preg_match('/^[0-9]+\z/', $w) === 1 && (int) $w >= 0 && (int) $w <= 1440) ? ''
                  : mi_t('UI.PRUEF_SPERRZEIT');
         case 'auto_takt':
-            return (ctype_digit($w) && (int) $w >= 60 && (int) $w <= 3600) ? ''
+            return (preg_match('/^[0-9]+\z/', $w) === 1 && (int) $w >= 60 && (int) $w <= 3600) ? ''
                  : mi_t('UI.PRUEF_AUTO_TAKT');
         case 'auto_geraete':
             // Leer heisst ALLE. Sonst Geraetenummern durch Komma getrennt -
@@ -995,12 +1001,16 @@ function mi_wert_pruefen($schluessel, $wert)
         case 'fenster_ein':
             return ($w === '0' || $w === '1') ? '' : mi_t('UI.PRUEF_JANEIN');
         case 'fenster_frist':
-            return (ctype_digit($w) && (int) $w <= 600) ? ''
+            return (preg_match('/^[0-9]+\z/', $w) === 1 && (int) $w <= 600) ? ''
                  : mi_t('UI.PRUEF_FENSTER_FRIST');
         case 'fenster_zuordnung':
             return mi_fenster_zuordnung($w) !== null ? ''
                  : mi_t('UI.PRUEF_FENSTER_ZUORDNUNG');
         /* Gruppe 15 (4.5.18): Haken der MQTT-Befehle und die Anwesenheit (V1). */
+        case 'schaubild_takt':
+        case 'schaubild_steuern':
+            foreach (schaubild_block_pruefen(array(substr($schluessel, 10) => $w)) as $k) { return mi_e(schaubild_t($k, array('t' => 'mi_t'))); }
+            return '';
         case 'befehle_mqtt_ein':
         case 'befehle_eingreifend_ein':
         case 'anwesenheit_ein':
@@ -1009,11 +1019,11 @@ function mi_wert_pruefen($schluessel, $wert)
             return in_array($w, array('verschieben', 'spar', 'aus'), true) ? ''
                  : mi_t('UI.PRUEF_ANW_VERHALTEN');
         case 'anwesenheit_verschiebung':
-            return (ctype_digit($w) && (int) $w <= 100) ? '' : mi_t('UI.PRUEF_VERSCHIEBUNG');
+            return (preg_match('/^[0-9]+\z/', $w) === 1 && (int) $w <= 100) ? '' : mi_t('UI.PRUEF_VERSCHIEBUNG');
         case 'anwesenheit_frist':
-            return (ctype_digit($w) && (int) $w <= 3600) ? '' : mi_t('UI.PRUEF_ANW_FRIST');
+            return (preg_match('/^[0-9]+\z/', $w) === 1 && (int) $w <= 3600) ? '' : mi_t('UI.PRUEF_ANW_FRIST');
         case 'tls':
-            // 4.5.27 (G1): genau auto, 0 oder 1 - ungetrimmt verglichen wie im Dienst. Eine ganze Zahl aus einer
+            // 4.5.27 (G1): genau auto, 0, 1 oder 2 - ungetrimmt verglichen wie im Dienst. Eine ganze Zahl aus einer
             // Sicherung gilt wie jeder andere Zahlenwert dieser Linie als ihre Ziffern; 1.0 nicht.
             return ((is_string($wert) || is_int($wert)) && mi_wert_tls((string) $wert)) ? '' : mi_t('UI.PRUEF_TLS');
         case 'vorkuehlen':
@@ -1677,7 +1687,7 @@ function mi_dienst_pid()
     $pfade = mi_paths();
     $datei = $pfade['datadir'] . '/dienst.pid';
     $roh = is_readable($datei) ? trim((string) @file_get_contents($datei)) : '';
-    if ($roh === '' || !ctype_digit($roh)) {
+    if ($roh === '' || !preg_match('/^[0-9]+\z/', $roh)) {
         return null;
     }
     $pid = (int) $roh;
@@ -2799,7 +2809,7 @@ function mi_smactive_probe()
     $q = (string) @file_get_contents($datei);
     // Die Positivliste steht ausgeschrieben in EINER Zeile.
     $liste = array();
-    if (preg_match('#/\^tab-\(([a-z|]+)\)\$/#', $q, $m)) {
+    if (preg_match('#/\^tab-\(([a-z|]+)\)(?:\$|\\\\z)/#', $q, $m)) {
         $liste = explode('|', $m[1]);
     }
     preg_match_all('/href="index\.php\?form=([a-z]+)"/', $q, $mv);
@@ -3066,6 +3076,17 @@ function mi_ansage_schluessel()
 function mi_ansage_vorgaben()
 {
     return array('tts' => ansage_werk_block(), 'ansage_regeln' => ansage_regeln_vorgaben(), 'ansage_haken' => array('ausfall' => 1, 'fehler' => 1), 'meldung' => meld_vorgaben(mi_meld_haken_vorgabe(), mi_meld_haken_vorgabe()), 'ansage_token_herkunft' => array(), 'ansage_aus_datei' => 0);
+}
+
+/** Der Satz, warum ein Schluessel der Sprachansagen nicht gilt (nie ein Wert); ohne Kennung des Moduls der allgemeine Satz. */
+function mi_ansage_warum($k, $w)
+{
+    $g = '';
+    if ($k === 'tts' && is_array($w)) { ansage_wert_pruefen(ansage_sicherung_bereinigen($w), $g, mi_ansage_modi()); }
+    if ($k === 'ansage_regeln' && is_array($w)) { ansage_regeln_wert($w, $g); }
+    if ($g === '') { return mi_t('ANSAGEPLUGIN.M_FEHL'); }
+    $t = ansage_kennung_text($g, mi_ansage_k());
+    return strpos($t, $k . '.') === 0 ? $t : $k . ': ' . $t;
 }
 
 /** Wertpruefung fuer die Sprachansagen: null = nicht meine Schluessel, sonst tauglich ja/nein. */
@@ -3571,7 +3592,8 @@ function mi_sicherung_spaet()
         'anwesenheit_verhalten', 'anwesenheit_verschiebung', 'anwesenheit_frist', 'anwesenheit_geraete',
         'tts', 'ansage_regeln', 'ansage_haken',                                                   // seit 4.5.19
         'vorkuehlen',                                                                             // seit 4.5.22
-        'tls');                                                                                   // seit 4.5.27
+        'tls',                                                                                    // seit 4.5.27
+        'schaubild_takt', 'schaubild_steuern');
 }
 
 /** Die Beschreibung dieser Linie fuer das gemeinsame Sicherungsmodul. */
@@ -3589,7 +3611,7 @@ function mi_sicherung_beschreibung()
                           * abgewiesen (wie bis 4.5.27). Gemessen am Block der DATEI ($roh), denn Regel 3 des Moduls
                           * setzt ein leeres Feld vorher auf den geltenden Wert. */
                          if (ansage_sicherung_mangel($roh) || mi_ansage_wert('tts', ansage_sicherung_bereinigen($w)) !== true) {
-                             return 'tts: ' . mi_e(mi_t('ANSAGEPLUGIN.M_FEHL'));
+                             return mi_e(mi_ansage_warum('tts', $w));
                          }
                          return '';
                      },
@@ -3627,7 +3649,7 @@ function mi_sicherung_beschreibung()
         'teile' => array('geraete' => 'mi_sicherung_geraete'),
         'pruefen' => function ($k, $w) {
             $a = mi_ansage_wert($k, $w);
-            if ($a !== null) { return $a ? '' : mi_e($k) . ': ' . mi_e(mi_t('ANSAGEPLUGIN.M_FEHL')); }
+            if ($a !== null) { return $a ? '' : mi_e(mi_ansage_warum((string) $k, $w)); }
             $g = mi_wert_pruefen((string) $k, $w);
             /* 4.5.34: kein Praefix auf einem gemeinsamen Bereich unter haus/ (Regeln/07) - wie im Formular. */
             if ($g === '' && $k === 'mqtt_praefix' && is_string($w) && hb_bereich($w) !== '') {
@@ -3733,7 +3755,7 @@ function mi_sicherung_geraete($w, $jetzt = null)
         }
         $port = isset($g['port']) ? trim((string) $g['port']) : '6444';
         if ($port === '') { $port = '6444'; }
-        if (!ctype_digit($port) || (int) $port < 1 || (int) $port > 65535) {
+        if (!preg_match('/^[0-9]+\z/', $port) || (int) $port < 1 || (int) $port > 65535) {
             $mangel[] = sprintf(mi_t('UI.SICH_GERAET_PORT'), $nr);
             continue;
         }

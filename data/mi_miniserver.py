@@ -20,7 +20,8 @@ WAS SICH IN 4.5.27 GEAENDERT HAT
    zurueckgewandelt (nicht unquote_plus: ein '+' bleibt ein '+').
 3. Verbindungsart wie LoxBerry (Punkt G1-G4, Bauart Dashboard 0.9.44 und
    BLE-Scanner 1.3.41). Einstellung tls in midea2lox.cfg: "auto" (wie
-   LoxBerry, Vorgabe), "0" (unverschluesselt), "1" (verschluesselt). Jeder
+   LoxBerry, Vorgabe), "0" (unverschluesselt), "1" (verschluesselt), seit
+   4.5.36 "2" (nur mit geprueftem Zertifikat, ms_tls.py). Jeder
    andere Wert wird nicht gedeutet: es wird nichts gesendet (G1). Ein
    bestehendes "0" bleibt "0"; den Widerspruch zum LoxBerry meldet
    widerspruch_tls() (G3). Einer Umleitung wird nie gefolgt; eine Umleitung
@@ -37,15 +38,16 @@ import configparser
 import json
 import os
 import re
-import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
 
-TLS_ERLAUBT = ("auto", "0", "1")
+import ms_tls
+
+TLS_ERLAUBT = ("auto", "0", "1", "2")
 
 TLS_UNGUELTIG = ("Die Einstellung 'Verbindung zum Miniserver' (tls) hat den ungueltigen Wert %r; erlaubt sind "
-                 "auto, 0 und 1. An den Miniserver wird nichts per HTTP gesendet.")
+                 "auto, 0, 1 und 2. An den Miniserver wird nichts per HTTP gesendet.")
 
 UMLEITUNG_TEXT = ("Der Miniserver verlangt eine verschluesselte Verbindung (Umleitung auf https). Im Reiter "
                   "Einstellungen 'Verbindung zum Miniserver' auf 'wie LoxBerry' oder 'verschluesselt (TLS)' "
@@ -73,14 +75,14 @@ def verbindungsart(wahl, ms):
     """(TLS ja/nein, Port) aus der Einstellung tls und dem Miniserver-Eintrag.
 
     "auto": TLS genau dann, wenn der LoxBerry https sagt (lb_sagt_https);
-    "1" immer, "0" nie. Jeder andere Wert wird nicht gedeutet: ValueError.
+    "1" und "2" immer, "0" nie. Jeder andere Wert wird nicht gedeutet: ValueError.
     Port bei TLS Porthttps (fehlt oder ungueltig: 443), sonst Port (fehlt oder
     ungueltig: 80). Dieselbe Regel steht in mi_ms_verbindung() (mi_lib.php).
     """
-    # Nur genau "auto", "0" und "1" - die Konfiguration ist eine INI-Datei, ihre Werte sind Zeichenketten.
+    # Nur genau "auto", "0", "1" und "2" - die Konfiguration ist eine INI-Datei, ihre Werte sind Zeichenketten.
     if not isinstance(wahl, str) or wahl not in TLS_ERLAUBT:
         raise ValueError(TLS_UNGUELTIG % (wahl,))
-    tls = lb_sagt_https(ms) if wahl == "auto" else wahl == "1"
+    tls = lb_sagt_https(ms) if wahl == "auto" else wahl in ("1", "2")
     if tls:
         return True, _port_aus(ms.get("Porthttps"), 443)
     return False, _port_aus(ms.get("Port"), 80)
@@ -171,21 +173,12 @@ class KeineUmleitung(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def ssl_kontext():
-    """Verschluesselt, nicht beglaubigt: das Zertifikat des Miniservers lautet auf einen Namen unter
-    dyndns.loxonecloud.com, angesprochen wird die IP. LoxBerry haelt es selbst so (Bauart BLE-Scanner 1.3.41)."""
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
-
-
 def ms_url(ms, tls, port, pfad):
     """Die Adresse eines Aufrufs - ohne Zugangsdaten, an EINER Stelle."""
     return "{0}://{1}:{2}/{3}".format("https" if tls else "http", ms["adresse"], int(port), str(pfad).lstrip("/"))
 
 
-def senden(ms, wahl, name, wert, zeitgrenze=5, agent="Midea2Lox"):
+def senden(ms, wahl, name, wert, zeitgrenze=5, agent="Midea2Lox", log=None):
     """Einen virtuellen Eingang setzen: /dev/sps/io/<name>/<wert>.
 
     Rueckgabe (code, fehler, umleitung): code ist der HTTP-Status oder None, fehler '' bei 200, umleitung
@@ -203,17 +196,19 @@ def senden(ms, wahl, name, wert, zeitgrenze=5, agent="Midea2Lox"):
         roh = "{0}:{1}".format(ms["benutzer"], ms.get("kennwort") or "").encode("utf-8")
         anfrage.add_header("Authorization", "Basic " + base64.b64encode(roh).decode("ascii"))
     handler = [KeineUmleitung()]
-    if tls:
-        handler.append(urllib.request.HTTPSHandler(context=ssl_kontext()))
-    oeffner = urllib.request.build_opener(*handler)
     try:
-        with oeffner.open(anfrage, timeout=zeitgrenze) as r:
+        if tls:
+            handler.append(urllib.request.HTTPSHandler(
+                context=ms_tls.kontext(ms["adresse"], port, wahl == "2", log, zeitgrenze)))
+        with urllib.request.build_opener(*handler).open(anfrage, timeout=zeitgrenze) as r:
             code = getattr(r, "status", None) or r.getcode()
             return code, ("" if code == 200 else "HTTP %s" % code), False
     except urllib.error.HTTPError as f:
         if umleitung_erkannt(f):
             return f.code, ("HTTP %s - Umleitung auf eine https-Adresse; ihr wird nicht gefolgt." % f.code), True
         return f.code, "HTTP %s" % f.code, False
+    except ms_tls.ZertifikatFehler as f:
+        return None, f.satz, False
     except (urllib.error.URLError, OSError, ValueError) as f:
-        grund = getattr(f, "reason", f)
+        grund = f.reason if isinstance(f, urllib.error.URLError) else f
         return None, "%s: %s" % (type(f).__name__, grund), False

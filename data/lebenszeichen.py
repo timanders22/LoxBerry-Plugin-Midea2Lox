@@ -167,7 +167,7 @@ def main(argv):
         # (Haus/Klima -> Haus_Klima_status_dienst). Bis 4.5.16 blieb er stehen.
         name = (praefix + '_status_dienst').replace('/', '_')
         code, fehler, umgeleitet = mi_miniserver.senden(ms, wert(cfg, 'tls', 'auto'), name, laeuft, 5,
-                                                        'Midea2Lox-Lebenszeichen')
+                                                        'Midea2Lox-Lebenszeichen', _LOGGER)
         if umgeleitet:
             _LOGGER.warning('Lebenszeichen %s=%s nicht zugestellt: %s', name, laeuft, mi_miniserver.UMLEITUNG_TEXT)
             return 1

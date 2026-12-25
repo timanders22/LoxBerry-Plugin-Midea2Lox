@@ -311,6 +311,9 @@ function mi_pruefungen($cfg)
      * Zwei Listen an zwei Orten laufen auseinander, sobald jemand nur eine
      * anfasst - und man merkt es nicht, weil beide fuer sich stimmig
      * aussehen. Deshalb haelt diese Zeile sie gegeneinander. */
+    list($sbok, $sbsatz) = schaubild_pruefzeile(require __DIR__ . '/schaubild_linie.php');
+    $z[] = array(mi_e(mi_t('SCHAUBILD.PRUEFUNG')), $sbok ? 1 : 0, mi_e($sbsatz));
+
     list($rok, $ranz, $rab) = mi_retain_probe();
     $z[] = array(mi_e(mi_t('PRUEF.RETAIN')), $rok === null ? 2 : ($rok ? 1 : 0),
         $rok === null ? mi_t('UI.DIENST_NICHT_LESBAR')
@@ -440,6 +443,10 @@ function mi_pruefungen($cfg)
     } else {
         $z[] = array(mi_e(mi_t('PRUEF.TLS')), 1, mi_e(sprintf(mi_t('UI.TLS_ZIEL'), $mi_vb['tls'] ? 'https' : 'http',
             (int) $mi_vb['port'], $mi_vb['gelesen'] ? ($mi_vb['lb_https'] ? 'https' : 'http') : mi_t('UI.TLS_LB_UNBEKANNT'))));
+    }
+    if ($mi_vb['tls'] !== null && $mi_vb['adresse'] !== '') {
+        list($mi_zs, $mi_zt) = mstls_pruefzeile($mi_vb['adresse'], $mi_vb['port'], $mi_vb['tls'], $mi_tw === '2', 'mi_t');
+        $z[] = array(mi_e(mi_t('MSTLS.PRUEF')), $mi_zs < 0 ? 2 : $mi_zs, mi_e($mi_zt));
     }
     if ($mi_lms !== null && !empty($mi_lms['umleitung'])) {
         $z[] = array(mi_e(mi_t('PRUEF.TLS_UMLEITUNG')), 0, mi_te('UI.TLS_UMLEITUNG'));

@@ -299,6 +299,9 @@
  *   - Nichts davon wird von einer bestehenden Funktion gerufen: eine Linie, die die neuen Funktionen nicht ruft, laeuft
  *     byte- und verhaltensgleich mit 1.4.3. Wer sie ruft, prueft function_exists('ansage_block_pruefen').
  *
+ * 1.5.2 (25.12.2026): Gilt ein gespeicherter Block als 'aus', weil ein Eintrag ungueltig ist, nennen ansage_pruefzeile() und
+ *   ansage_regel_lage() diesen Eintrag und den Grund (Saetze K_BLOCK_*, Kreuz) statt "ist aus". Keine neuen Texte.
+ *
  * 1.5.1 (13.12.2026, Beitrag von Liver64, AWM-Abfuhr PR #4): Ist Sonos4Lox installiert und sind Zonen eingerichtet, bietet
  *   das Formular die Sonos-Zone (Ziel 1 und weitere Ziele) als Auswahl aus den Schluesseln von sonoszonen an; sonst bleibt das
  *   Freitextfeld. Ein gespeicherter Name, den Sonos4Lox nicht mehr kennt, bleibt waehlbar. Neuer Text P_SONOS_ZONE_WAEHLEN.
@@ -342,7 +345,7 @@ if (PHP_SAPI !== 'cli') {
 
 if (!defined('ANSAGE_FASSUNG')) {
 
-define('ANSAGE_FASSUNG', '1.5.1');
+define('ANSAGE_FASSUNG', '1.5.2');
 
 /** Ab dieser Fassung nimmt das Plugin Dashboard Ansagen an (seit 1.4.0). */
 define('ANSAGE_TAFEL_MIN', '0.9.40');
@@ -2134,7 +2137,8 @@ function ansage_pruefzeile(array $tts, $offen, array $k = array())
         return ansage_pruefzeile_ziele($tts, $offen, $k);          // seit 1.2.0
     }
     if ($modus === 'aus') {
-        return array(-2, $e(ansage_t('T_AUS', $k)));
+        list($st, $satz) = ansage_aus_satz($k);
+        return array($st, $e($satz));
     }
     if ($modus === 'audioserver') {
         return array(-1, $e(ansage_t('T_AUDIOSERVER', $k)));
@@ -4498,6 +4502,16 @@ function ansage_selbsttest()
     $pruef('130 block oder aus: kaputt', ansage_block_oder_aus(array('mode' => 'boese'))['mode'], 'aus');
     $pruef('130 block oder aus: fremd', ansage_block_oder_aus(array('mode' => 'alexang', 'fremd' => 1))['mode'], 'aus');
     $pruef('130 block oder aus: bleibt', ansage_block_oder_aus(array('mode' => 'cc4lox'))['mode'], 'cc4lox');
+    $k152 = array('t' => function ($s) { return array('ANSAGE.T_AUS' => 'aus', 'ANSAGE.K_BLOCK_UNGUELTIG' => 'ungueltig %s: %s', 'ANSAGE.K_BLOCK_AUS' => 'bleibt aus')[$s] ?? $s; });
+    $b152 = ansage_block_oder_aus(array('mode' => 'musicserver', 'ip' => '192.168.1.5', 'port' => 0));
+    $z152 = ansage_pruefzeile($b152, false, $k152);
+    $pruef('152 ungueltiger Eintrag wird genannt', array($z152[0], strpos($z152[1], 'ungueltig tts.port: ') === 0, substr($z152[1], -10)), array(0, true, 'bleibt aus'));
+    $pruef('152 auch in der Lage der Regeln', ansage_regel_lage($b152, ansage_regeln_vorgaben(), $k152, false)[0], $z152);
+    $b152 = ansage_block_oder_aus(array('mode' => 'aus'));
+    $pruef('152 bewusst aus bleibt aus', ansage_pruefzeile($b152, false, $k152), array(-2, 'aus'));
+    ansage_block_oder_aus(array('mode' => 'boese'));
+    ansage_block_oder_aus(null);
+    $pruef('152 ohne Block kein Mangel', ansage_pruefzeile(array('mode' => 'aus'), false, $k152), array(-2, 'aus'));
 
     // Eingerichtet oder nicht
     $bk130 = array('home' => '', 'nachbar' => function ($m) use (&$nb130) { return isset($nb130[$m]) ? $nb130[$m] : null; });
@@ -6438,9 +6452,25 @@ function ansage_block_oder_aus($tts, $modi = null)
 {
     $g = '';
     $p = ansage_wert_pruefen($tts, $g, $modi);
+    ansage_block_mangel($p === null && is_array($tts) ? ansage_block_pruefen($tts, $modi) : array());
     if ($p === null) { $p = array('mode' => 'aus'); }
     list($b) = ansage_vervollstaendigen($p, 'aus');
     return $b;
+}
+
+/** Was ansage_block_oder_aus() zuletzt in diesem Aufruf beanstandet hat (Form von ansage_block_pruefen()); leer = nichts (seit 1.5.2). */
+function ansage_block_mangel($neu = null)
+{
+    static $lage = array();
+    if ($neu !== null) { $lage = $neu; }
+    return $lage;
+}
+
+/** Warum nichts gesprochen wird: array(Stand, Klartext) - der ungueltige Eintrag oder "ist aus" (seit 1.5.2). */
+function ansage_aus_satz(array $k)
+{
+    $l = ansage_block_mangel();
+    return $l && $l['block'] === null ? array(0, ansage_block_zeile($l, $k)) : array(-2, ansage_t('T_AUS', $k));
 }
 
 /**
@@ -7213,7 +7243,7 @@ function ansage_regel_lage(array $tts, array $regeln, array $k, $offen)
     $z = array();
     $modus = isset($tts['mode']) && is_string($tts['mode']) ? $tts['mode'] : '';
     if ($modus === 'aus') {
-        $z[] = array(-2, $t('T_AUS'));
+        $z[] = ansage_aus_satz($k);
     } else {
         list($block, $bereit, $off) = ansage_ziele_bereit(ansage_tafel_einreihen(ansage_tts_vor_ort($tts, $k), $regeln, $k), $k);
         $n = array();

@@ -24,6 +24,9 @@
  * und headers_sent() immer falsch.
  */
 
+require_once __DIR__ . '/eingaben.php';
+eingaben_pruefen(array('bezeichnung' => 2, 'tts_ziel_art' => 1, 'tts_ziel_ein' => 1, 'tts_ziel_laut' => 1,
+    'tts_ziel_loeschen' => 1, 'tts_ziel_sprache' => 1, 'tts_ziel_wo' => 1, 'vk' => 2));
 require_once 'loxberry_web.php';
 require_once __DIR__ . '/mi_lib.php';
 
@@ -63,7 +66,7 @@ if ($mi_wache !== '') {
  * zurueck auf Einstellungen. Die Zeile darunter, die Reiterleiste im HTML
  * und die id der Flaechen muessen deckungsgleich bleiben; der Reiter Test
  * zaehlt das nach (mi_smactive_probe). */
-$mi_muster = '/^tab-(settings|mqtt|loxone|automatik|test|log)$/';
+$mi_muster = '/^tab-(settings|schaubild|mqtt|loxone|automatik|test|log)\z/';
 $mi_wunsch = $mi_wunsch_wache !== ''
     ? $mi_wunsch_wache
     : (isset($_GET['form']) && is_string($_GET['form']) ? 'tab-' . $_GET['form'] : '');
@@ -83,12 +86,15 @@ if ($mi_wache !== '') {
 // die mitgereisten (mi_x2_pruefen).
 $mi_eingaben = null;
 $mi_x2 = null;
+$mi_sb = require __DIR__ . '/schaubild_linie.php';
+$mi_sb_felder = mi_fmt() . '<input data-role="none" type="hidden" name="activetab" value="tab-schaubild">';
 
 /* O1 (ab 4.5.10): das Ergebnis des vorigen POST - NUR beim GET gelesen
  * (Regeln/04: beim POST ist die Fehlerliste zugleich der Sammler der
  * Eingabepruefung, eine alte Meldung darin verhinderte das naechste
  * Speichern). mi_einmal_abholen() loescht die Datei beim Lesen. */
 if (!isset($_SERVER['REQUEST_METHOD']) || $_SERVER['REQUEST_METHOD'] !== 'POST') {
+    schaubild_abruf($mi_sb, $mi_sb_felder);
     $mi_em = mi_einmal_abholen();
     if (is_array($mi_em)) {
         $mi_emliste = function ($s) use ($mi_em) {
@@ -118,7 +124,7 @@ if (!isset($_SERVER['REQUEST_METHOD']) || $_SERVER['REQUEST_METHOD'] !== 'POST')
  * Fail closed: bei mehr als einer Aktion wird KEINE ausgefuehrt. */
 $mi_aktionen = array('speichern', 'speichern_suchen', 'mqtt_speichern',
                      'bez_speichern', 'dienst', 'test', 'schalten', 'vorlage',
-                     'mi_sichern', 'mi_zurueck', 'auto_speichern');
+                     'mi_sichern', 'mi_zurueck', 'auto_speichern', 'action');
 $mi_gesetzt = array();
 foreach ($mi_aktionen as $mi_a) {
     if (isset($_POST[$mi_a])) { $mi_gesetzt[] = $mi_a; }
@@ -153,6 +159,13 @@ if ($mi_fehlten && $mi_wache === '' && !mi_upgrade_laeuft()) {
 /* ---------------------------------------------------------------- *
  * 5. Handler
  * ---------------------------------------------------------------- */
+
+// ---------- Schaubild (schaubild.php, schaubild_linie.php) ----------
+if (isset($_POST['action']) && $_POST['action'] === 'schaubild') {
+    list($mi_sb_ok, $mi_sb_satz) = schaubild_absenden($mi_sb, $_POST);
+    if ($mi_sb_ok) { $mi_meldung = mi_e($mi_sb_satz); } else { $mi_misslungen[] = mi_e($mi_sb_satz); }
+    $mi_tab = 'tab-schaubild';
+}
 
 // ---------- Einstellungen speichern ----------
 /* Sprachansagen, eigenes Formular. Die Testansage spricht immer. */
@@ -819,7 +832,14 @@ LBWeb::lbheader(plugin_kopftitel('Midea2Lox', __DIR__),
 .sm-log { background: #1e1e1e; color: #ddd; font-family: monospace; font-size: 0.82em;
   padding: 10px; border-radius: 6px; max-height: 460px; overflow: auto; white-space: pre-wrap; }
 .sm-knopfreihe { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0 4px; align-items: stretch; }
-.sm-knopfreihe form { margin: 0; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.sm-knopfreihe form { margin: 0; display: flex; flex-wrap: wrap; gap: 10px; max-width: 100%; }
+.sm-knopfreihe form > label, .sm-knopfreihe form > input { align-self: center; }
+@media (max-width: 640px) {
+    .sm-wrap .sm-knopfreihe .sm-btn, .sm-wrap a.sm-btn, .sm-wrap button.sm-btn { min-width: 0; max-width: 100%; box-sizing: border-box; white-space: normal; flex-shrink: 1; }
+    .sm-wrap select[data-role], .sm-wrap textarea[data-role], .sm-wrap input[data-role] { max-width: 100%; box-sizing: border-box; }
+    .sm-wrap label { white-space: normal; }
+    .sm-wrap code, .sm-wrap .sm-mono { overflow-wrap: anywhere; }
+}
 .sm-wrap .sm-knopfreihe button, .sm-wrap .sm-btn {
   border: 0 !important; border-radius: 6px !important; padding: 9px 16px !important;
   font-size: 0.9em !important; cursor: pointer; color: #fff !important;
@@ -938,6 +958,8 @@ if ($mi_pid !== null) {
 <div class="sm-tabs">
   <a class="sm-tab<?php echo $mi_tab === 'tab-settings' ? ' sm-active' : ''; ?>" data-ziel="tab-settings"
      href="index.php?form=settings"><?php echo mi_te('COMMON.LABEL_SETTINGS'); ?></a>
+  <a class="sm-tab<?php echo $mi_tab === 'tab-schaubild' ? ' sm-active' : ''; ?>" data-ziel="tab-schaubild"
+     href="index.php?form=schaubild"><?php echo mi_te('SCHAUBILD.REITER'); ?></a>
   <a class="sm-tab<?php echo $mi_tab === 'tab-mqtt' ? ' sm-active' : ''; ?>" data-ziel="tab-mqtt"
      href="index.php?form=mqtt"><?php echo mi_te('COMMON.LABEL_MQTT'); ?></a>
   <a class="sm-tab<?php echo $mi_tab === 'tab-loxone' ? ' sm-active' : ''; ?>" data-ziel="tab-loxone"
@@ -1052,7 +1074,7 @@ $mi_vb = mi_ms_verbindung((string) $mi_cfg['MINISERVER'], $mi_tls);
   <label for="tls"><?php echo mi_t('UI.TLS'); ?></label>
   <select data-role="none" id="tls" name="tls">
 <?php
-foreach (array('auto' => 'UI.TLS_AUTO', '0' => 'UI.TLS_AUS', '1' => 'UI.TLS_EIN') as $mi_tw => $mi_tk) {
+foreach (array('auto' => 'UI.TLS_AUTO', '0' => 'UI.TLS_AUS', '1' => 'UI.TLS_EIN', '2' => 'MSTLS.OPT_STRENG') as $mi_tw => $mi_tk) {
     echo '    <option value="' . mi_e($mi_tw) . '"' . ($mi_tls === (string) $mi_tw ? ' selected' : '') . '>'
        . mi_te($mi_tk) . '</option>' . "\n";
 }
@@ -1073,6 +1095,7 @@ if ($mi_vb['tls'] === null) {
   <div class="sm-alert sm-warn"><?php echo mi_te('UI.TLS_WIDERSPRUCH'); ?></div>
 <?php } ?>
   <p class="sm-small"><?php echo mi_t('UI.TLS_HILFE'); ?></p>
+  <p class="sm-small"><?php echo mi_te('MSTLS.HINWEIS'); ?></p>
 </div>
 
 <h2><?php echo mi_te('SETTINGS.HEAD_MIDEA'); ?></h2>
@@ -1203,6 +1226,11 @@ if ($mi_altwerte) { ?>
 </div>
 
 <!-- ================================= MQTT ================================= -->
+<div class="sm-pane<?php echo $mi_tab === 'tab-schaubild' ? ' sm-active' : ''; ?>" id="tab-schaubild">
+<h2><?php echo mi_te('SCHAUBILD.REITER'); ?></h2>
+<?php echo schaubild_reiter_html($mi_sb, $mi_sb_felder); ?>
+</div>
+
 <div class="sm-pane<?php echo $mi_tab === 'tab-mqtt' ? ' sm-active' : ''; ?>" id="tab-mqtt">
 <div class="sm-legende">
 <span><i class="sm-punkt sm-b-aktion"></i> <?php echo mi_t('UI.LEG_AKTION'); ?></span>
@@ -2166,5 +2194,6 @@ $mi_zeilen = mi_log_tail();
     zeige(<?php echo json_encode($mi_tab); ?>);
 })();
 </script>
+<script src="beschriftung.js?v=<?= (int) @filemtime(__DIR__ . '/beschriftung.js') ?>" defer></script>
 
 <?php LBWeb::lbfooter(); ?>
