@@ -35,6 +35,22 @@ $mi_meldung  = '';
 $mi_fehler   = array();
 $mi_hinweise = array();
 
+/* Vor jedem Lesen, Ergaenzen und Speichern der Einstellungen. */
+list($mi_heilung, $mi_heilung_pfad) = mi_config_heilen();
+if ($mi_heilung === 'geheilt') {
+    $mi_hinweise[] = mi_e(mi_t('UI.ZWEIT_GEHEILT')
+        . ($mi_heilung_pfad !== '' ? ' ' . sprintf(mi_t('UI.ZWEIT_KAPUTT'), $mi_heilung_pfad) : ''));
+} elseif ($mi_heilung === 'fehler') {
+    $mi_hinweise[] = mi_e(sprintf(mi_t('UI.ZWEIT_FEHLER'), $mi_heilung_pfad));
+}
+list($mi_heilung_g, $mi_heilung_pfad) = mi_devices_heilen();
+if ($mi_heilung_g === 'geheilt') {
+    $mi_hinweise[] = mi_e(mi_t('UI.ZWEIT_GERAETE')
+        . ($mi_heilung_pfad !== '' ? ' ' . sprintf(mi_t('UI.ZWEIT_KAPUTT'), $mi_heilung_pfad) : ''));
+} elseif ($mi_heilung_g === 'fehler') {
+    $mi_hinweise[] = mi_e(sprintf(mi_t('UI.ZWEIT_FEHLER'), $mi_heilung_pfad));
+}
+
 $mi_cfg = mi_config_read();
 $mi_fehlten = mi_cfg_fehlende();
 

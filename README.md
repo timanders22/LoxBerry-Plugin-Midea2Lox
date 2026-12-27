@@ -10,6 +10,16 @@ Integration von Klimaanlagen der Midea-Gruppe in Loxone — als LoxBerry-Plugin.
 > Was sich gegenüber 3.4.8 geändert hat, steht in den Release-Beschreibungen
 > ab 4.0.0.
 
+## Neu in 4.5.37
+
+- **Neu – Zustand im Healthcheck des LoxBerry:** Das Plugin meldet dem LoxBerry selbst, ob es arbeitet. Geprüft wird: ob Klimageräte hinterlegt sind, ob der Dienst läuft und sich jede Minute meldet, welche Geräte über 30 Minuten hinweg auf keine Abfrage antworten und ob Automatik, Fensterkopplung, Anwesenheit und Vorkühlen arbeiten, falls sie eingeschaltet sind. Zu sehen ist das in LoxBerry unter *Healthcheck*.
+- Fehlt die Einstellungsdatei oder ist sie leer oder beschädigt, etwa nach einem Stromausfall, holt das Öffnen der Plugin-Seite die Einstellungen aus der Zweitschrift zurück und sagt es; der Dienst startet danach von selbst wieder. Bisher zeigte die Seite dann die Werkseinstellungen, und ein Update legte die Zweitschrift beiseite, statt sie einzuspielen. Dasselbe gilt für die Geräteliste.
+- Die Zweitschriften der Einstellungen und der Geräteliste werden jetzt bei jedem Speichern und nach jeder Gerätesuche erneuert, bisher nur bei einem Update und beim Zurückspielen.
+- Bricht ein Update ab und bleiben die Werkseinstellungen stehen, holt das Öffnen der Seite die eigenen Einstellungen ebenfalls zurück.
+- Während einer Aktualisierung fassen „Starten“ und „Neu starten“ den Dienst nicht an und sagen es. Die Installation startet ihn am Ende selbst, wenn er vorher lief; „Anhalten“ wirkt weiterhin und gilt auch danach.
+- Wird eine abgebrochene Aktualisierung wiederholt, etwa nach einem Stromausfall, kommen Einstellungen und Daten auf den Stand davor zurück. Ein inzwischen angehaltener Dienst bleibt dabei aus.
+- Springt die Uhr des LoxBerry während einer Aktualisierung zurück, ruht der Hintergrundlauf trotzdem bis zu ihrem Ende. Bisher konnte er mitten in der Aktualisierung anlaufen.
+
 ## Neu in 4.5.36
 
 - **Neuer Reiter „Schaubild“:** Er zeigt je Klimagerät einen Ring mit Raum-, Soll- und Außentemperatur, dazu Betriebsart, Luftfeuchte und Leistung und das Zeitfenster des Vorkühlens. Der Dienst legt dafür die zuletzt empfangenen Werte in `data/plugins/Midea2Lox/werte.json` ab. Solltemperatur, Ein/Aus, Betriebsart und Lüfter lassen sich dort erst schalten, wenn „Regler im Schaubild dürfen schalten“ angehakt ist (ab Werk aus); der Probelauf zeigt vorher, was gesendet würde, und darunter stehen die letzten 20 Befehle.

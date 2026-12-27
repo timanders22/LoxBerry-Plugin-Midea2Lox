@@ -433,6 +433,7 @@ start_dienst() {
     fi
     echo "Starte Midea2Lox..."
     touch "$sollmarke" 2>/dev/null
+    rm -f "$datadir.upgrade_anfang/merker/"*
     uebereignen "$sollmarke"
     cd "$datadir" || return 1
     if [ "$(id -u)" -eq 0 ]; then
@@ -484,6 +485,7 @@ stop_dienst() {
     # Zuerst die Merkmarke fort - sonst startet der Waechter den Dienst in
     # der naechsten Minute wieder, waehrend hier noch beendet wird.
     rm -f "$sollmarke"
+    [ -n "${UPGD_LAEUFT:-}" ] || rm -f "$datadir.upgrade_anfang/merker/"* "$datadir.upgrade_daten/daten/soll_laufen" "$datadir.lief_vorher"
     if p=$(laufende_pid); then
         echo "Beende Midea2Lox (PID $p)..."
         kill "$p" 2>/dev/null
@@ -528,6 +530,10 @@ rueck=0
 # rein lesend und ungesperrt. E6 (4.5.18): der Zweig 'waechter' ist entfallen -
 # der Waechter (cron/cron.01min) ruft 'start', das den Merker selbst achtet; der
 # Zweig war toter Code mit dem falschen Kommentar "Vom Cron benutzt".
+if [ "$1" = restart ] && marke_gilt; then
+    echo "Eine Aktualisierung dieses Plugins laeuft - der Dienst wurde nicht angefasst. Lief er vorher und wurde er seitdem nicht angehalten, startet ihn die Installation am Ende selbst; sonst danach erneut starten."
+    exit 0
+fi
 case "$1" in
     'start'|''|'stop'|'restart')
         startsperre_nehmen || exit 1 ;;

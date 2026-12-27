@@ -1,0 +1,39 @@
+#!/usr/bin/env php
+<?php
+/* Einstieg fuer den LoxBerry-Healthcheck, in allen Linien byte-gleich (Stamm: Werkzeuge/gemeinsam/healthcheck).
+ * Linieneigen ist nur gesund_linie.php daneben; alles Weitere steht in gesund.php. */
+error_reporting(E_ALL & ~E_DEPRECATED & ~E_NOTICE);
+ini_set('display_errors', '0');
+ini_set('log_errors', '0');
+ob_start();
+
+$gesund_plugin = basename(__DIR__);
+$gesund_wurzel = basename(dirname(__DIR__)) === 'plugins' ? dirname(dirname(dirname(__DIR__))) : '';
+$gesund_modul = '';
+foreach ($gesund_wurzel !== ''
+        ? array($gesund_wurzel . '/webfrontend/html/plugins/' . $gesund_plugin,
+                $gesund_wurzel . '/webfrontend/htmlauth/plugins/' . $gesund_plugin, __DIR__)
+        : array(dirname(__DIR__) . '/webfrontend/html', dirname(__DIR__) . '/webfrontend/htmlauth', __DIR__) as $gesund_ort) {
+    if (is_file($gesund_ort . '/gesund.php')) {
+        $gesund_modul = $gesund_ort . '/gesund.php';
+        break;
+    }
+}
+if ($gesund_modul === '') {
+    $gesund_marke = $gesund_wurzel . '/data/plugins/' . $gesund_plugin . '.upgrade_laeuft';
+    $gesund_seit = $gesund_wurzel !== '' && is_file($gesund_marke) ? trim((string) file_get_contents($gesund_marke)) : '';
+    $gesund_seit = preg_match('/^[0-9]{1,12}\z/', $gesund_seit) ? time() - (int) $gesund_seit : -1;
+    $gesund_update = $gesund_seit >= 0 && $gesund_seit < 3600;
+    ob_end_clean();
+    echo json_encode(array('desc' => $gesund_plugin, 'status' => $gesund_update ? 6 : 3, 'result' => $gesund_update
+        ? 'Das Plugin wird gerade aktualisiert. / The plugin is being updated.'
+        : $gesund_plugin . ': Das Plugin ist unvollständig installiert (gesund.php fehlt). / The plugin is not completely installed.'), JSON_UNESCAPED_UNICODE) . "\n";
+    exit(0);
+}
+require_once $gesund_modul;
+
+$gesund = gesund_beginn(__DIR__, isset($argv[1]) ? (string) $argv[1] : 'check');
+foreach ($gesund['laden'] as $gesund_datei) {
+    require_once $gesund_datei;
+}
+gesund_ende($gesund);

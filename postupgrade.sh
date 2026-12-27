@@ -4,6 +4,11 @@
 # Holt die in preupgrade.sh gesicherten Konfigurationsdateien zurueck
 # und startet den Dienst.
 
+# [upgrade_daten] Argumente des Installers festhalten und den Baustein laden; am Ende raeumt er den Stand
+# [upgrade_daten] fuer den Abbruchfall ab.
+UPGD_ORDNER="$3"; UPGD_WURZEL="$5"
+[ -f "$(dirname "$0")/upgrade_daten.sh" ] && . "$(dirname "$0")/upgrade_daten.sh"
+
 PTEMPDIR=$1
 PDIR=$3
 # Rueckfall, falls sudo die Umgebung ausgeraeumt hat (env_reset).
@@ -170,6 +175,10 @@ echo "<INFO> Stelle die gesicherten Konfigurationsdateien wieder her"
 # Sicherung nicht (mi_inhalt oben); alles andere kommt wie bisher aus der
 # Sicherung. Die Sicherung faellt danach nur, wenn jede zurueckgestellte Datei
 # byteweise angekommen ist - das ist die Rueckholung nach Inhalt.
+mi_anfang() {  # midea2lox.cfg $1 traegt nur den Anfang von $2 (nach einem Stromausfall abgeschnitten)
+    [ "${1##*/}" = midea2lox.cfg ] && [ -s "$1" ] && [ -f "$2" ] || return 1
+    [ "$(wc -c < "$1")" -lt "$(wc -c < "$2")" ] && cmp -s -n "$(wc -c < "$1" | tr -d ' ')" "$1" "$2"
+}
 MI_BEHALTEN=0
 if [ -d "$SICHER/config" ] && [ -n "$(ls -A "$SICHER/config" 2>/dev/null)" ]; then
 	MI_ZIEL="$LBHOME/config/plugins/$PDIR"
@@ -179,7 +188,8 @@ if [ -d "$SICHER/config" ] && [ -n "$(ls -A "$SICHER/config" 2>/dev/null)" ]; th
 	for mi_q in "$SICHER"/config/* "$SICHER"/config/.[!.]*; do
 		[ -e "$mi_q" ] || continue
 		mi_n=${mi_q##*/}
-		if [ -f "$mi_q" ] && ! mi_inhalt "$mi_n" "$mi_q" && mi_inhalt "$mi_n" "$MI_ZIEL/$mi_n"; then
+		if [ -f "$mi_q" ] && { ! mi_inhalt "$mi_n" "$mi_q" || mi_anfang "$mi_q" "$MI_ZIEL/$mi_n"; } \
+		   && mi_inhalt "$mi_n" "$MI_ZIEL/$mi_n"; then
 			MI_BEHIELT="$MI_BEHIELT $mi_n"
 			continue
 		fi
@@ -307,4 +317,6 @@ if [ -f "$MARKE" ]; then
 	fi
 fi
 
+# [upgrade_daten] Alles ist zurueckgespielt: den Stand fuer den Abbruchfall abraeumen.
+if command -v upgrade_daten_fertig >/dev/null 2>&1; then upgrade_daten_fertig "$UPGD_ORDNER" "$UPGD_WURZEL"; fi
 exit 0

@@ -7,6 +7,7 @@ require_once __DIR__ . '/sicherung.php';
 require_once __DIR__ . '/schaubild.php';
 require_once __DIR__ . '/haus_bereiche.php';     // gemeinsame Bereiche unter haus/ (seit 4.5.34, Regeln/07)
 require_once __DIR__ . '/ms_tls.php';
+require_once __DIR__ . '/gesund.php';
 /**
  * Midea2Lox - gemeinsame Funktionen der Oberflaeche
  *
@@ -1118,14 +1119,15 @@ function mi_cfg_fehlende_datei($datei)
  * eine Zeile ohne Trenner, ein Wert vor dem ersten Abschnitt, eine
  * eingerueckte Fortsetzungszeile, ein doppelter Schluessel oder Abschnitt -,
  * ergibt null: der Dienst startet mit einer solchen Datei nicht, und die
- * Oberflaeche sagt dann "kaputt" statt eines halben Standes.
+ * Oberflaeche sagt dann "kaputt" statt eines halben Standes. Ebenso jedes
+ * Nullbyte (Stromausfall beim Schreiben).
  *
  * Rueckgabe: array(abschnitt => array(schluessel => wert)) oder null.
  */
 function mi_ini_lesen($datei)
 {
     $roh = @file_get_contents($datei);
-    if ($roh === false) {
+    if ($roh === false || strpos($roh, "\0") !== false) {
         return null;
     }
     if (strncmp($roh, "\xEF\xBB\xBF", 3) === 0) {
@@ -1439,11 +1441,50 @@ function mi_datei_schreiben($ziel, $inhalt, $rechte = 0600)
  *
  * Fail closed: faellt EIN Wert durch mi_wert_taugt(), wird gar nichts
  * geschrieben. "Den einen weglassen" hinterliesse eine Konfiguration, die es
- * nie gab.
+ * nie gab. Ebenso, solange die Einstellungen aus der Zweitschrift
+ * zurueckzuholen sind: $cfg traegt dann die Vorgaben.
  */
 function mi_config_write($cfg)
 {
-    return mi_config_write_datei(mi_paths()['config'], $cfg);
+    if (mi_cfg_heilbar() || !mi_config_write_datei(mi_paths()['config'], $cfg)) {
+        return false;
+    }
+    mi_zweitschrift_ziehen('midea2lox.cfg');
+    return true;
+}
+
+/** Die Zweitschrift einer Datei des Konfigordners erneuern. Traegt die Datei nichts Eigenes, bleibt die Zweitschrift, wie sie ist. */
+function mi_zweitschrift_ziehen($name)
+{
+    $datei = mi_paths()[$name === 'devices.cfg' ? 'devices' : 'config'];
+    $gut = $name === 'devices.cfg' ? mi_devices_hat_inhalt($datei) : mi_cfg_hat_inhalt($datei);
+    if ((string) mi_paths()['home'] === '' || !$gut) {
+        return false;
+    }
+    $zweit = mi_zweitschrift_pfad($name);
+    $inhalt = (string) @file_get_contents($datei);
+    if (@file_get_contents($zweit) === $inhalt || mi_datei_schreiben($zweit, $inhalt, 0600)) {
+        return true;
+    }
+    mi_ansage_zeile('Die Zweitschrift ' . basename($zweit) . ' liess sich nicht erneuern - Platz und Rechte pruefen.');
+    return false;
+}
+
+/** Traegt diese devices.cfg Geraete, und ist sie heil? Dieselbe Frage stellt mi_inhalt() in preupgrade.sh. */
+function mi_devices_hat_inhalt($datei)
+{
+    $roh = is_file($datei) ? @file_get_contents($datei) : false;
+    if (!is_string($roh) || substr($roh, -1) !== "\n" || strpos($roh, "\0") !== false
+        || preg_match('/^[ \t]*\[[^\]\r\n]*\][ \t\r]*$/m', $roh) !== 1) {
+        return false;
+    }
+    foreach (explode("\n", $roh) as $z) {
+        $z = trim($z);
+        if ($z !== '' && strpos('#;[', $z[0]) === false && strpos($z, '=') === false) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /** Wie mi_config_write(), in eine bestimmte Datei (4.5.28, fuer die Probe im Reiter Test). Die Schluessel aus
@@ -1469,6 +1510,83 @@ function mi_config_write_datei($datei, $cfg)
     // Seit 4.5.10 ueber mi_datei_schreiben() (C9): Rechte vor dem Inhalt,
     // Laenge verglichen, keine Nebendatei mit dem Kennwort bleibt liegen.
     return mi_datei_schreiben($datei, $z, 0600);   // enthaelt das Midea-Passwort
+}
+
+/** Traegt diese midea2lox.cfg Einstellungen? Lesbar wie fuer den Dienst, [default] nicht leer, nicht abgeschnitten. */
+function mi_cfg_hat_inhalt($datei)
+{
+    $ini = mi_ini_lesen($datei);
+    return is_array($ini) && !empty($ini['default'])
+        && (substr((string) @file_get_contents($datei), -1) === "\n" || !mi_cfg_fehlende_datei($datei));
+}
+
+/** Nur Vorgaben, wie nach einem abgebrochenen Update? */
+function mi_cfg_ist_vorgabe($datei)
+{
+    $ini = mi_ini_lesen($datei);
+    return is_array($ini) && !empty($ini['default']) && !array_diff_assoc($ini['default'], mi_vorgaben());
+}
+
+/** Fehlt midea2lox.cfg, ist sie leer oder beschaedigt, und traegt die Zweitschrift Einstellungen? */
+function mi_cfg_heilbar()
+{
+    $datei = mi_paths()['config'];
+    clearstatcache();
+    return (string) mi_paths()['home'] !== '' && (!file_exists($datei) || is_readable($datei))
+        && (!mi_cfg_hat_inhalt($datei) || mi_cfg_ist_vorgabe($datei))
+        && mi_cfg_hat_inhalt(mi_zweitschrift_pfad('midea2lox.cfg')) && !mi_cfg_ist_vorgabe(mi_zweitschrift_pfad('midea2lox.cfg'));
+}
+
+/**
+ * Fehlende, leere oder beschaedigte Einstellungen aus der Zweitschrift zurueckholen. Nur fuer die Oberflaeche.
+ * Rueckgabe array(lage, pfad): 'nichts', 'geheilt' (pfad: der beiseitegelegte Stand, sonst ''), 'fehler' (pfad: was
+ * sich nicht schreiben liess).
+ */
+function mi_config_heilen()
+{
+    if (!mi_cfg_heilbar() || mi_upgrade_laeuft()) {
+        return array('nichts', '');
+    }
+    $datei = mi_paths()['config'];
+    $zweit = mi_zweitschrift_pfad('midea2lox.cfg');
+    $roh = (string) @file_get_contents($datei);
+    $rest = preg_replace('/^[ \t]*(?:[#;].*|\[[^\]\r\n]*\][ \t\r]*)$/m', '', $roh);
+    $kaputt = trim((string) $rest, " \t\r\n") !== '' && !mi_cfg_ist_vorgabe($datei) ? $datei . '.kaputt' : '';
+    if ($kaputt !== '' && !mi_datei_schreiben($kaputt, $roh, 0600)) {
+        return array('fehler', $kaputt);
+    }
+    if (!mi_datei_schreiben($datei, (string) @file_get_contents($zweit), 0600)) {
+        return array('fehler', $datei);
+    }
+    @unlink(mi_paths()['datadir'] . '/neustartzaehler');   // der Waechter versucht den Start wieder
+    mi_ansage_zeile('Die Einstellungsdatei ' . $datei . ' fehlte oder war leer oder beschaedigt; sie wurde aus der '
+        . 'Zweitschrift ' . basename($zweit) . ' zurueckgeholt.'
+        . ($kaputt !== '' ? ' Der vorherige Stand liegt als ' . basename($kaputt) . ' daneben.' : ''));
+    return array('geheilt', $kaputt);
+}
+
+/** Wie mi_config_heilen(), fuer die Geraeteliste devices.cfg. */
+function mi_devices_heilen()
+{
+    $datei = mi_paths()['devices'];
+    $zweit = mi_zweitschrift_pfad('devices.cfg');
+    clearstatcache();
+    if ((string) mi_paths()['home'] === '' || mi_upgrade_laeuft() || (file_exists($datei) && !is_readable($datei))
+        || mi_devices_hat_inhalt($datei) || !mi_devices_hat_inhalt($zweit)) {
+        return array('nichts', '');
+    }
+    $roh = (string) @file_get_contents($datei);
+    $kaputt = trim((string) preg_replace('/^[ \t]*[#;].*$/m', '', $roh), " \t\r\n") !== '' ? $datei . '.kaputt' : '';
+    if ($kaputt !== '' && !mi_datei_schreiben($kaputt, $roh, 0600)) {
+        return array('fehler', $kaputt);
+    }
+    if (!mi_datei_schreiben($datei, (string) @file_get_contents($zweit), 0600)) {
+        return array('fehler', $datei);
+    }
+    mi_ansage_zeile('Die Geraeteliste ' . $datei . ' fehlte oder war leer oder beschaedigt; sie wurde aus der '
+        . 'Zweitschrift ' . basename($zweit) . ' zurueckgeholt.'
+        . ($kaputt !== '' ? ' Der vorherige Stand liegt als ' . basename($kaputt) . ' daneben.' : ''));
+    return array('geheilt', $kaputt);
 }
 
 /** Einen Wert lesen, mit Vorgabe. */
@@ -1637,7 +1755,11 @@ function mi_devices_bezeichnung_schreiben(array $zuordnung)
     }
     $inhalt = rtrim(implode("\n", $aus), "\n") . "\n";
     // Seit 4.5.10 ueber mi_datei_schreiben() (C9).
-    return mi_datei_schreiben($datei, $inhalt, 0600);
+    if (!mi_datei_schreiben($datei, $inhalt, 0600)) {
+        return false;
+    }
+    mi_zweitschrift_ziehen('devices.cfg');
+    return true;
 }
 
 /** Die ID fuer die Beispiele in den Befehlstabellen. */
@@ -2090,7 +2212,7 @@ function mi_mqtt_config()
         'port'      => (int) $hole('Brokerport', 'brokerport', 1883),
         'user'      => (string) $hole('Brokeruser', 'brokeruser', ''),
         'local'     => (int) $hole('Uselocalbroker', 'uselocalbroker', 1) ? true : false,
-        'autostart' => (int) $hole('Gatewayautostart', 'gatewayautostart', 1) ? true : false,
+        'autostart' => gesund_autostart($hole('Gatewayautostart', 'gatewayautostart', null)),
     );
 }
 
@@ -3851,15 +3973,7 @@ function mi_sicherung_speichern($neu, $jetzt, $r)
         mi_sicherung_schreiblage($geraete ? 'halb' : '');
         return false;
     }
-    if ((string) mi_paths()['home'] !== '') {
-        $paare = array(array(mi_paths()['config'], mi_zweitschrift_pfad('midea2lox.cfg')));
-        if ($geraete) { $paare[] = array(mi_paths()['devices'], mi_zweitschrift_pfad('devices.cfg')); }
-        foreach ($paare as $pz) {
-            $inhalt = @file_get_contents($pz[0]);
-            // Gelingt es nicht, meldet das Modul es fuer die Konfiguration (K_ZWEITSCHRIFT); gespeichert ist trotzdem.
-            if (is_string($inhalt)) { mi_datei_schreiben($pz[1], $inhalt, 0600); }
-        }
-    }
+    if ($geraete) { mi_zweitschrift_ziehen('devices.cfg'); }
     return true;
 }
 
@@ -4443,6 +4557,90 @@ function mi_mqtt_namen($cfg = null)
                           ? '-1' : '', 's' => $w[1], 'id' => '');
     }
     return $aus;
+}
+
+/** Die Namenstabelle als Soll-Liste fuer die Haken im Gateway V2. */
+function mi_v2_haken_soll($cfg)
+{
+    $aus = array();
+    foreach (mi_mqtt_namen($cfg) as $z) {
+        if ($z['v2'] !== '') {
+            $aus[] = array('thema' => mi_mqtt_topic($cfg) . '/' . $z['thema'], 'name' => $z['name'], 'noncached' => $z['v2'] === 'N');
+        }
+    }
+    return $aus;
+}
+
+/** Geraete, deren Versuche laenger als $frist in Folge scheitern: vergebene Bezeichnung, sonst "Klimageraet 2". */
+function mi_gesund_stumm(array $geraete, $frist)
+{
+    $w = isset(mi_paths()['werte']) ? gesund_json(mi_paths()['werte']) : null;
+    $aus = array();
+    foreach ($geraete as $i => $g) {
+        $e = isset($w['geraete'][$g['id']]) ? $w['geraete'][$g['id']] : null;
+        if (is_array($e) && !empty($e['aus_seit']) && (int) $e['ts'] - (int) $e['aus_seit'] > $frist) { $aus[] = $g['bezeichnung'] !== '' ? $g['bezeichnung'] : mi_t('UI.KLIMAGERAET') . ' ' . ($i + 1); }
+    }
+    return $aus;
+}
+
+/** Eingeschaltete Nebenfunktionen ohne aktuellen Stand und MQTT-Themen, auf denen noch kein Wert ankam. */
+function mi_gesund_neben(array $cfg)
+{
+    list($al, $ad) = mi_automatik_lage($cfg);
+    list($fl, $fd) = mi_fenster_lage($cfg);
+    list($vl) = mi_vorkuehlen_lage($cfg);
+    list($wl) = mi_anwesenheit_lage($cfg);
+    $steht = array();
+    foreach (array('UI.AUTO_F_EIN' => $al, 'UI.FENSTER_S' => $fl, 'UI.ANW_S' => $wl, 'UI.VK_S' => $vl) as $k => $lage) {
+        if ($lage !== 'aus' && $lage !== 'ok') { $steht[] = mi_t($k); }
+    }
+    $leer = array();
+    foreach ($al === 'ok' && isset($ad['abo']) && is_array($ad['abo']) ? array('auto_thema_regel', 'auto_thema_pv') : array() as $k) {
+        $t = mi_cfg($cfg, $k, '');
+        if ($t !== '' && !array_key_exists($t, $ad['abo'])) { $leer[] = $t; }
+    }
+    foreach ($fl === 'ok' ? $fd['fenster'] : array() as $n => $e) {
+        if (!is_array($e) || !isset($e['wert'])) { $leer[] = 'haus/tuer/' . $n . '/offen'; }
+    }
+    return array($steht, $leer);
+}
+
+/** Die Fakten fuer den Healthcheck (gesund.php); schreibt nichts. */
+function mi_gesund_lage()
+{
+    $p = mi_paths();
+    $cfg = mi_config_read();
+    $kaputt = is_file($p['config']) && !mi_cfg_hat_inhalt($p['config']);
+    $geraete = mi_devices();
+    $bereit = (bool) $geraete;
+    list($alter) = mi_lebenszeichen();
+    $alter = $alter === null ? -1 : max(0, (int) $alter);
+    $konto = array('UI.BENUTZER' => mi_cfg($cfg, 'MideaUser', ''), 'UI.PASSWORT' => mi_cfg($cfg, 'MideaPassword', ''));
+    $leer = array_keys($konto, '', true);
+    $b = array(gesund_b_konfig($kaputt), count($leer) === 1 ? gesund_b_fehlt(array(mi_t($leer[0]))) : null);
+    if (!$bereit) {
+        $b[] = $kaputt || $leer ? null : array(4, mi_t('GESUND.KEIN_GERAET'));
+        $b[] = $kaputt || count($leer) < 2 ? null : gesund_b_einrichten(mi_t('UI.KLIMAGERAET'));
+    } else {
+        $soll = is_file($p['sollmarke']);
+        $laeuft = !is_dir('/proc') || mi_dienst_pid() !== null;
+        $b[] = gesund_b_dienst($soll, $soll && $laeuft);
+        if ($soll && !$laeuft && is_file($p['datadir'] . '/umgebung_fehlt')) { $b[] = array(3, mi_t('GESUND.UMGEBUNG')); }
+        $ms = $p['general'] !== '' ? gesund_json($p['general']) : null;
+        $b[] = $ms === null ? null : gesund_b_miniserver(!empty($ms['Miniserver']));
+        if ($soll && $laeuft) {
+            $seit = gesund_dateialter($p['datadir'] . '/dienst.pid');
+            $b[] = gesund_b_alter('LEBEN', $alter, 180, null, $seit);
+            $b[] = gesund_b_stumm(mi_gesund_stumm($geraete, 1800));
+            if ($seit < 0 || $seit > 1800) {
+                list($steht, $ohne) = mi_gesund_neben($cfg);
+                if ($steht) { $b[] = array(4, sprintf(mi_t('GESUND.STEHT'), gesund_aufzaehlung($steht))); }
+                if ($ohne) { $b[] = array(4, sprintf(mi_t('GESUND.OHNE_WERT'), gesund_aufzaehlung($ohne))); }
+            }
+        }
+    }
+    return array('bereit' => $bereit, 'befunde' => $b, 'gut' => gesund_gut('LEBEN', $alter),
+        'mqtt' => 'broker', 'haken' => $bereit ? mi_v2_haken_soll($cfg) : null);
 }
 
 /**

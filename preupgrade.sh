@@ -4,6 +4,8 @@
 # [upgrade_daten] upgrade_daten.sh (neben diesem Skript) den ganzen Datenordner.
 UPGD_ORDNER="$3"; UPGD_WURZEL="$5"
 [ -f "$(dirname "$0")/upgrade_daten.sh" ] || { echo "<FAIL> Der Baustein upgrade_daten.sh fehlt neben $(basename "$0") - das Paket ist unvollstaendig, nichts angefasst."; exit 2; }
+# [upgrade_daten] Einstellungen und Dienstmerker festhalten; nach einem abgebrochenen Update zuerst dessen Stand herstellen.
+. "$(dirname "$0")/upgrade_daten.sh" && upgrade_daten_anfang "$UPGD_ORDNER" "$UPGD_WURZEL" "$(dirname "$0")"
 
 # [Midea2Lox] Fehlerweg fuer den gemeinsamen Baustein (upgrade_daten.sh 1.1.0, Regeln/06; seit 4.5.28): scheitert
 # unten das Sichern des Datenordners, bricht die Aktualisierung mit Rueckgabe 2 ab, und die bisherige Fassung bleibt
@@ -161,6 +163,8 @@ zs_schluss() {   # Fehlschlag gesammelt: Marke weg, Abbruch vor purge_installati
     [ "$MI_MARKE_VORHER" = 1 ] || rm -f "$MARKE" 2>/dev/null
     # Die Python-Umgebung liegt beiseite (weiter unten); die bisherige Fassung braucht sie.
     [ -d "$MI_VV" ] && [ ! -e "$MI_VJETZT" ] && mv -T "$MI_VV" "$MI_VJETZT" 2>/dev/null
+    # "stop" hat soll_laufen entfernt; lief der Dienst, kommt der Merker zurueck.
+    [ -n "${MI_LIEF:-}" ] && [ -f "$MI_LIEF" ] && : > "$ARGV5/data/plugins/$ARGV3/soll_laufen" 2>/dev/null
     exit 2
 }
 
@@ -518,9 +522,20 @@ NETZ_CFG="$NETZ_BASE/config/plugins/$NETZ_PDIR"
 # beim Schreiben blieb eine Zweitschrift mit 0 Byte). Die Meldung
 # "Zweitschrift ... angelegt" stand bis 4.5.7 unbedingt am Ende, auch wenn
 # nichts angelegt war (Fall D2).
+mi_verloren() {  # $1 midea2lox.cfg -> 0, wenn sie fehlt, leer oder beschaedigt ist (nicht: Vorgabe, nur unvollstaendig)
+    [ -s "$1" ] || return 0
+    [ "$(tr -d '\000' < "$1" | wc -c)" -eq "$(wc -c < "$1")" ] || return 0
+    grep -q '^[[:space:]]*\[default\][[:space:]]*$' "$1" || return 0
+    grep -v '^[[:space:]]*[#;]' "$1" | grep -q '=' || return 0
+    [ "$(tail -c 1 "$1" | wc -l)" -ne 1 ] && ! grep -q '^[[:space:]]*lox_timeout[[:space:]]*=' "$1"
+}
+mi_anfang() {  # midea2lox.cfg $1 traegt nur den Anfang von $2 (nach einem Stromausfall abgeschnitten)
+    [ "${1##*/}" = midea2lox.cfg ] && [ -s "$1" ] && [ -f "$2" ] || return 1
+    [ "$(wc -c < "$1")" -lt "$(wc -c < "$2")" ] && cmp -s -n "$(wc -c < "$1" | tr -d ' ')" "$1" "$2"
+}
 mi_zweitschrift() {  # $1 Dateiname im Konfigordner
     local q="$NETZ_CFG/$1" z="$NETZ_BASE/config/plugins/$NETZ_PDIR.backup.$1"
-    if mi_inhalt "$1" "$q"; then
+    if mi_inhalt "$1" "$q" && ! mi_anfang "$q" "$z"; then
         if zs_hinlegen "$q" "$z"; then
             echo "<INFO> Zweitschrift $1 angelegt."
         else
@@ -532,6 +547,9 @@ mi_zweitschrift() {  # $1 Dateiname im Konfigordner
     elif [ -f "$z" ] && [ "$MI_MARKE_VORHER" = 1 ]; then
         echo "<WARNING> $1 fehlt, ist unvollstaendig oder die mitgelieferte Vorgabe -"
         echo "<WARNING> die Zweitschrift des abgebrochenen Updates bleibt unveraendert: $z"
+    elif { [ "$1" = devices.cfg ] || { [ "$1" = midea2lox.cfg ] && { mi_verloren "$q" || mi_anfang "$q" "$z" || mi_vorgabe "$1" "$q"; }; }; } && mi_inhalt "$1" "$z"; then
+        echo "<WARNING> $1 fehlt, ist leer oder beschaedigt oder die Vorgabe - der Inhalt"
+        echo "<WARNING> kommt nach dem Update aus der Zweitschrift: $z"
     elif [ -f "$z" ]; then
         # I5: eine Zweitschrift aus einem FRUEHEREN Vorgang wird nicht
         # eingespielt (Entscheidung 1), sondern beiseitegelegt.

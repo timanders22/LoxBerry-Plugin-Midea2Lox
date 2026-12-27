@@ -2105,7 +2105,9 @@ WERTE_SCHAUBILD = ('power_state', 'target_temperature', 'indoor_temperature', 'o
 
 def werte_stand_schreiben(geraet_id, online, paare):
     """data/.../werte.json fuer den Reiter Schaubild - unteilbar wie lebenszeichen.json."""
-    e = {'ts': int(time.time()), 'online': 1 if online else 0}
+    jetzt = int(time.time())
+    e = {'ts': jetzt, 'online': 1 if online else 0,
+         'aus_seit': 0 if online else _WERTE_STAND.get(str(geraet_id), {}).get('aus_seit') or jetzt}
     for thema, wert in paare:
         name = thema.split('/', 1)[-1]
         if name in WERTE_SCHAUBILD:

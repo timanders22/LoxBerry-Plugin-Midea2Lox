@@ -585,6 +585,7 @@ function mi_discover()
      * erfolgreiches ohne Ausgabe endeten fuer den Anwender im gleichen
      * gruenen Kasten. Eine leere Ausgabe bei Rueckgabewert ungleich 0 ist
      * kein "nichts gefunden", sondern das Gegenteil. */
+    mi_zweitschrift_ziehen('devices.cfg');
     $text = trim($aus);
     // M7 (4.5.18): Rueckgabe 3 = es laeuft schon eine Suche - kein Abbruch, nur warten.
     if ($code === 3) {
