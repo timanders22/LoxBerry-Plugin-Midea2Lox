@@ -83,26 +83,32 @@ data_path = 'REPLACELBPDATADIR' #### REPLACE LBPDATADIR ####
 # Ersetzt durch feste Zuordnungstabellen und Typumwandlung. Was nicht in der
 # Tabelle steht, wird protokolliert und verworfen - nicht ausgefuehrt.
 
-_ANSAGE_STAND = {}
+_ANSAGE_STAND = {}     # Anlass|Name -> [gestoert, letzter Ruf, Abstand zum naechsten (None: keiner mehr noetig), in dieser Lage seit]
 
 
 def ansage_lage(anlass, gestoert, name="", frist=0):
     """Seit 4.5.19: den Zustand eines Anlasses an mi_ansage.php geben. Ausgabeart, Nachtruhe, Sperre und Schalter prueft die gemeinsame Sprachausgabe.
-    Die Flanke und den ersten Lauf merkt die Bruecke. name: nur fuer die Unterscheidung, nie eine Geraetekennung im Satz. Ein Fehler stoert den Dienst nicht."""
+    Die Flanke und den ersten Lauf merkt die Bruecke. name: nur fuer die Unterscheidung, nie eine Geraetekennung im Satz. Ein Fehler stoert den Dienst nicht.
+    Bei jeder Abfrage rufen: Gestoert geht jede Minute hinaus, in Ordnung beim Wechsel und danach, bis die Bruecke geantwortet hat und nichts mehr wartet.
+    frist zaehlt nur ueber Abfragen hinweg, die dieser Dienst selbst gesehen hat: ihre Dauer geht als erlaubte Luecke mit, nach einem Dienststart gilt die Vorgabe."""
     schluessel = anlass + "|" + name
     alt = _ANSAGE_STAND.get(schluessel)
     jetzt = time.monotonic()
-    if alt is not None and alt[0] == bool(gestoert) and (not gestoert or jetzt - alt[1] < 60):
+    neu = alt is None or alt[0] != bool(gestoert)
+    if not neu and (alt[2] is None or jetzt - alt[1] < alt[2]):
         return
-    _ANSAGE_STAND[schluessel] = (bool(gestoert), jetzt)
+    stand = _ANSAGE_STAND[schluessel] = [bool(gestoert), jetzt, 60 if neu or gestoert else min(900, 2 * alt[2]), jetzt if neu else alt[3]]
+    luecke = max(600, int(jetzt - stand[3]) + 60)
     pfad = os.path.dirname(os.path.abspath(__file__))
-    aufruf = ["php", os.path.join(pfad, "mi_ansage.php"), anlass, "1" if gestoert else "0", os.path.basename(pfad), name, str(int(frist))]
+    aufruf = ["php", os.path.join(pfad, "mi_ansage.php"), anlass, "1" if gestoert else "0", os.path.basename(pfad), name, str(int(frist)), str(luecke)]
 
     def laufen():
         try:
-            subprocess.run(aufruf, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
+            antwort = subprocess.run(aufruf, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, check=False).stdout
         except (OSError, subprocess.SubprocessError):
-            pass
+            return
+        if b"ANSAGE;STAND=1" in antwort and not neu and not gestoert:
+            stand[2] = 60 if b";WARTET=1" in antwort else None
 
     threading.Thread(target=laufen, name="ansage", daemon=True).start()
 
@@ -2651,6 +2657,8 @@ async def send_to_midea(data, hand=False):
                     device._online = False
                     await send_to_loxone(device, 0)
                     _LOGGER.error("Error on Authenticate: %s", fehler)
+                    if statusupdate == 1:
+                        ansage_lage("ausfall", True, str(device_id), 1800)
                     return
                 retries = 0
 
@@ -2691,7 +2699,8 @@ async def send_to_midea(data, hand=False):
 
             # Seit 4.5.19: Ausfall und Geraetefehler als Ansage, die Kennung nur zur Unterscheidung, nie im Satz.
             ansage_lage("ausfall", not bool(device.online), str(device_id), 1800)
-            ansage_lage("fehler", bool(getattr(device, "error_code", 0)), str(device_id), 0)
+            if device.online:     # ohne gelungenen Abruf ist der Fehlercode leer oder alt
+                ansage_lage("fehler", bool(getattr(device, "error_code", 0)), str(device_id), 0)
         else: ### apply() AC changes
             if support_mode == 1:
                 _LOGGER.info("apply() on support Mode for Loxone Configs createt with Midea2Lox V2.x --> MQTT disabled. If you want to use MQTT you need to update your Loxoneconfig")

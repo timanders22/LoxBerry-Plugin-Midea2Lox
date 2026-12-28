@@ -37,7 +37,7 @@ if (PHP_SAPI !== 'cli' && isset($_SERVER['SCRIPT_FILENAME'])
 }
 if (!function_exists('gesund_fassung')) {
 
-define('GESUND_FASSUNG', '1.1.0');
+define('GESUND_FASSUNG', '1.2.0');
 define('GESUND_MARKE_GILT', 3600);
 define('GESUND_HOCHFAHREN', 600);
 define('GESUND_NACHSICHT', 86400);
@@ -101,6 +101,12 @@ function gesund_texte()
         'ALT' => array('%1$s vor %2$s, erwartet nach höchstens %3$s.', '%1$s %2$s ago, expected after %3$s at most.'),
         'VOR' => array('%1$s vor %2$s.', '%1$s %2$s ago.'),
         'SEIT_START' => array('Der Dienst läuft seit %s. %s', 'The service has been running for %s. %s'),
+        'ORDNER_DATEN' => array('Der Datenordner des Plugins lässt sich nicht beschreiben (Speicherkarte voll, nur lesbar oder falsche Rechte). Was sich das Plugin merkt, geht beim nächsten Neustart des LoxBerry verloren.',
+            'The data folder of the plugin is not writable (memory card full, read-only or wrong permissions). What the plugin remembers is lost at the next restart of the LoxBerry.'),
+        'ORDNER_KONFIG' => array('Der Konfigurationsordner des Plugins lässt sich nicht beschreiben (Speicherkarte voll, nur lesbar oder falsche Rechte). Geänderte Einstellungen werden nicht gespeichert.',
+            'The configuration folder of the plugin is not writable (memory card full, read-only or wrong permissions). Changed settings are not saved.'),
+        'ORDNER_BEIDE' => array('Daten- und Konfigurationsordner des Plugins lassen sich nicht beschreiben (Speicherkarte voll, nur lesbar oder falsche Rechte). Geänderte Einstellungen werden nicht gespeichert, und was sich das Plugin merkt, geht beim nächsten Neustart des LoxBerry verloren.',
+            'The data and configuration folders of the plugin are not writable (memory card full, read-only or wrong permissions). Changed settings are not saved, and what the plugin remembers is lost at the next restart of the LoxBerry.'),
         'EINRICHTEN' => array('Noch nicht eingerichtet.', 'Not set up yet.'),
         'EINRICHTEN_WAS' => array('Noch nicht eingerichtet: %s.', 'Not set up yet: %s.'),
         'FEHLT' => array('In den Einstellungen fehlt: %s.', 'Missing in the settings: %s.'),
@@ -513,6 +519,22 @@ function gesund_b_takt($wurzel, $ordner, array $takte)
     return $fehlt ? array(3, gesund_t('TAKT_FEHLT', implode(', ', $fehlt))) : null;
 }
 
+/** Unter 64 KiB freiem Platz gilt ein Ordner wie in meld_ort() als nicht beschreibbar. $frei nur fuer den Selbsttest. */
+function gesund_beschreibbar($ordner, $frei = null)
+{
+    if (!is_dir($ordner)) { return !is_link($ordner); }     // Verweis ins Leere: der Datentraeger fehlt
+    if (!is_writable($ordner)) { return false; }
+    $frei = $frei === null ? (function_exists('disk_free_space') ? @disk_free_space($ordner) : false) : $frei;
+    return $frei === false || $frei >= 65536;
+}
+
+function gesund_b_ordner($wurzel, $ordner, $frei = null)
+{
+    $d = gesund_beschreibbar($wurzel . '/data/plugins/' . $ordner, $frei);
+    $k = gesund_beschreibbar($wurzel . '/config/plugins/' . $ordner, $frei);
+    return $d && $k ? null : array(4, gesund_t($d ? 'ORDNER_KONFIG' : ($k ? 'ORDNER_DATEN' : 'ORDNER_BEIDE')));
+}
+
 /** array(gilt, Alter in s): Unixzeit in der Marke, hoechstens GESUND_MARKE_GILT alt (Regeln/06); keine Marke: (false, -1). */
 function gesund_marke($wurzel, $ordner, $jetzt = null)
 {
@@ -569,7 +591,7 @@ function gesund_urteil(array $befunde, $gut = '')
 /** Fakten der Linie und gemeinsame Pruefungen zusammen: array(Stufe, Text). Auch fuer die Oberflaeche. */
 function gesund_gesamt(array $lage, $wurzel, $ordner, array $takte = array())
 {
-    $b = isset($lage['befunde']) && is_array($lage['befunde']) ? array_values($lage['befunde']) : array();
+    $b = array('ordner' => gesund_b_ordner($wurzel, $ordner)) + (isset($lage['befunde']) && is_array($lage['befunde']) ? array_values($lage['befunde']) : array());
     $b[] = gesund_b_takt($wurzel, $ordner, $takte);
     list(, $seit) = gesund_marke($wurzel, $ordner);
     if ($seit >= GESUND_MARKE_GILT) { $b[] = array(4, gesund_t('UPDATE_HAENGT', gesund_dauer($seit))); }
@@ -652,7 +674,10 @@ function gesund_beginn($bin, $was)
     $lib = $baum === 'bin' ? $bin . '/' . $datei : $wurzel . '/webfrontend/' . $baum . '/plugins/' . $ordner . '/' . $datei;
     if ($datei === '' || !is_file($lib)) { gesund_antwort($g, 3, gesund_t('UNVOLLSTAENDIG', basename($lib))); }
     $k = gesund_b_konfig_datei($wurzel, $ordner, isset($l['konfig']) && is_array($l['konfig']) ? $l['konfig'] : array());
-    if ($k !== null) { gesund_antwort($g, $k[0], $k[1]); }
+    if ($k !== null) {
+        list($stufe, $satz) = gesund_urteil(array($k, gesund_b_ordner($wurzel, $ordner)));
+        gesund_antwort($g, $stufe, $satz);
+    }
     foreach (empty($l['sdk']) ? array() : array('loxberry_system.php', 'loxberry_io.php') as $f) {
         if (stream_resolve_include_path($f) !== false) { $g['laden'][] = $f; }
     }
@@ -812,6 +837,17 @@ function gesund_selbsttest()
         $pruef('Takt nicht ausfuehrbar', gesund_b_takt($w, 'ordner', array('cron.01min'))[0], 3);
         chmod($w . '/system/cron/cron.01min/Name', 0755);
         $pruef('Takt da', gesund_b_takt($w, 'ordner', array('cron.01min')), null);
+    }
+    $leg('data/plugins/ordner/x', '');
+    $pruef('Ordner beschreibbar', array(gesund_b_ordner($w, 'ordner'), gesund_b_ordner($w, 'gibt_es_nicht', 0)), array(null, null));
+    $pruef('Karte voll', array(gesund_b_ordner($w, 'ordner', 65535), gesund_b_ordner($w, 'ordner', 65536)), array(array(4, gesund_t('ORDNER_DATEN')), null));
+    $leg('config/plugins/ordner/x', '');
+    $pruef('Karte voll, beide Ordner', gesund_b_ordner($w, 'ordner', 0), array(4, gesund_t('ORDNER_BEIDE')));
+    if (function_exists('posix_geteuid') && posix_geteuid() !== 0) {
+        chmod($w . '/config/plugins/ordner', 0500);
+        $r = gesund_gesamt(array('befunde' => array(array(4, 'a'))), $w, 'ordner');
+        $pruef('Konfigurationsordner gesperrt', $r, array(4, gesund_t('ORDNER_KONFIG') . ' a.'));
+        chmod($w . '/config/plugins/ordner', 0700);
     }
     $pruef('keine Marke', gesund_marke($w, 'ordner'), array(false, -1));
     $jetzt = time();

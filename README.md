@@ -10,6 +10,19 @@ Integration von Klimaanlagen der Midea-Gruppe in Loxone — als LoxBerry-Plugin.
 > Was sich gegenüber 3.4.8 geändert hat, steht in den Release-Beschreibungen
 > ab 4.0.0.
 
+## Neu in 4.5.38
+
+- **Ausfall erst nach 30 beobachteten Minuten:** War der LoxBerry oder der Dienst eine Weile aus, zählte diese Zeit mit, und nach dem Start genügte ein einziger misslungener Abruf für die Meldung „Ein Midea-Gerät antwortet nicht mehr“. Jetzt beginnen die 30 Minuten nach einer Pause neu.
+- **Keine falsche Entwarnung beim Fehlercode:** Antwortet ein Gerät nicht, bleibt ein gemeldeter Fehlercode bestehen. Bisher konnte nach einem Neustart des Dienstes „Der Fehler ist behoben“ hinausgehen und derselbe Fehler gleich danach noch einmal gemeldet werden.
+- Lässt sich ein Gerät mit Token und Schlüssel nach einem Neustart des Dienstes gar nicht erst anmelden, zählt das jetzt ebenfalls als Ausfall und wird nach 30 Minuten gemeldet. Bisher zeigte es nur der Healthcheck.
+- Kommt ein Gerät zurück, während die Störungsmeldung noch auf den Versand wartet, entfallen jetzt beide Meldungen. Bisher ging an SignalBot nur „antwortet nicht mehr“ hinaus und die Entwarnung fehlte.
+- Fällt ein Ereignis an, während gerade eine Ansage oder Meldung hinausgeht, folgt es jetzt unmittelbar danach. Bisher blieb es liegen, bis das nächste Ereignis kam, und verfiel nach zehn Minuten.
+- **Dienst angehalten:** Wurde der Dienst mit dem Knopf angehalten, während ein Gerät als ausgefallen gemeldet war, blieb ein andauernder Ausfall nach dem nächsten Start stumm, und nach einem behobenen kam Tage später noch eine Entwarnung. Mit dem Anhalten ist die Meldung jetzt erledigt: Ein andauernder Ausfall wird nach 30 Minuten neu gemeldet, eine Entwarnung kommt nicht mehr. Das gilt auch für einen gemeldeten Fehlercode. Nach einem Neustart des Dienstes oder einem Update gilt eine gemeldete Störung wie bisher als gemeldet.
+- **Ansagen und SignalBot:** Tritt dieselbe Störung nach einer Entwarnung bald wieder ein und hält an, kommt die zweite Meldung, sobald die eingestellte Sperre („Dieselbe Meldung frühestens wieder nach“) vorbei ist; bisher blieb sie aus. Wird eine Meldung eingeschaltet, während die Störung schon besteht, kommt sie nach der üblichen Wartezeit einmal; bisher blieb sie aus. Ist der MQTT-Broker gerade nicht erreichbar, geht die Meldung an SignalBot hinaus, sobald er wieder da ist; bisher ging sie verloren.
+- **Entwarnung geht nicht verloren:** Kam „antwortet wieder“ nicht hinaus, weil der LoxBerry gerade überlastet oder der MQTT-Broker nicht erreichbar war, wird es jetzt nachgeholt. Bisher blieb danach auch die nächste Störung desselben Geräts stumm. Bei langen Abfrageabständen konnte auch die Störungsmeldung ausbleiben, wenn der LoxBerry während der 30 Minuten kurz stockte; sie kommt jetzt nach der üblichen Zeit.
+- **Healthcheck bei voller oder gesperrter Speicherkarte:** Lassen sich Daten- oder Konfigurationsordner des Plugins nicht beschreiben, nennt der Healthcheck das jetzt als Warnung.
+- **SignalBot bekommt die Meldungen jetzt:** Bisher kam keine Meldung dieses Plugins bei SignalBot an, weil der Ordnername `Midea2Lox` Großbuchstaben enthält. Nötig ist dafür auch SignalBot ab Fassung 0.9.50; dort haken Sie Midea2Lox unter „Meldungen anderer Plugins annehmen von“ an.
+
 ## Neu in 4.5.37
 
 - **Neu – Zustand im Healthcheck des LoxBerry:** Das Plugin meldet dem LoxBerry selbst, ob es arbeitet. Geprüft wird: ob Klimageräte hinterlegt sind, ob der Dienst läuft und sich jede Minute meldet, welche Geräte über 30 Minuten hinweg auf keine Abfrage antworten und ob Automatik, Fensterkopplung, Anwesenheit und Vorkühlen arbeiten, falls sie eingeschaltet sind. Zu sehen ist das in LoxBerry unter *Healthcheck*.

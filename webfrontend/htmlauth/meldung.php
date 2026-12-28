@@ -16,7 +16,8 @@
  *   - Der Block 'meldung' der Konfiguration einer Linie: {ein: 0|1, haken: {Anlass: 0|1}, sperre_min: 0..1440}.
  *     Ab Werk ist 'ein' 0; die Haken stehen ab Werk wie die Ansage-Haken der Linie (die Linie nennt sie).
  *   - meld_regel_senden(): nimmt dieselben Eintraege wie ansage_regel_sprechen() (schluessel, text, dringend,
- *     sperre_min, nur_nach; wahlfrei 'anlass') und schickt die zugelassenen als EINE Nachricht an
+ *     sperre_min, nur_nach; wahlfrei 'anlass', 'weg' ('a' Ansage, 'm' Meldung, ohne: beide) und 'sperre_max' (hoechstens so
+ *     viele Minuten Sperre, fuer Alarme, die nur beim Eintritt gelegt werden)) und schickt die zugelassenen als EINE Nachricht an
  *     haus/meldung/<ordner> - JSON {"text", "dringend", "anlass", "zeit"}, QoS 0, NIE retained (ein Ereignis, kein
  *     Zustand: retained kaeme jede Meldung bei jedem Neustart von SignalBot noch einmal). Danach wird bis
  *     MELD_QUITTUNG_FRIST Sekunden auf haus/meldung/<ordner>/quittung gewartet ("angenommen" oder
@@ -30,13 +31,14 @@
  * Was NICHT hier: der Anlass selbst, der Text, das Protokoll der Linie, das Speichern der Konfiguration.
  *
  * Hausregeln, die hier eingebaut sind:
- *   - Kein Rueckgabewert und keine Datei traegt den Meldungstext (Ergebnisse nennen Anlass, Lage und Grund).
+ *   - Kein Rueckgabewert traegt den Meldungstext (Ergebnisse nennen Anlass, Lage und Grund); im Stand steht er nur, solange
+ *     eine Entwarnung auf den Broker wartet.
  *   - Ein Text, der wie ein Zugangsdatum aussieht (token=, passwort:, ein GitHub-Zugangsschluessel), wird nicht gesendet.
  *   - Die Broker-Anmeldung kommt aus config/system/general.json und erscheint nirgends.
  *   - Eine ungueltige gespeicherte Einstellung wird nicht still ersetzt: Sie gilt als "aus", der Reiter Test nennt
  *     sie (Regel "Lade-Beanstandungen", Regeln/05).
  *
- * Schreibt nur meldung_stand.json und meldung_letzte.json in einen VORHANDENEN Ordner, den die Linie nennt ($k['ordner']).
+ * Schreibt ausser in die Dateien, die die Linie nennt (Flanken, Merker), nur meldung_stand.json, meldung_letzte.json und glocke_warte.json in einen VORHANDENEN Ordner, den die Linie nennt ($k['ordner']).
  * Laeuft auf: PHP 7.4 bis 8.5. Schuetzt sich gegen doppeltes Laden; ein direkter Aufruf ueber den Webserver antwortet 403.
  * Kommandozeile: php meldung.php --selbsttest
  */
@@ -48,9 +50,382 @@ if (PHP_SAPI !== 'cli' && isset($_SERVER['SCRIPT_FILENAME'])
 }
 // Doppeltes Laden: Funktionen auf oberster Ebene legt PHP schon beim Uebersetzen an, ein 'return' davor schuetzt
 // nicht (gemessen 23.11.2026 an haus_bereiche.php). Deshalb steht alles im Bedingungsblock.
+if (!function_exists('meld_flanke')) {
+
+/**
+ * Flanke einer Stoerung mit Frist. $e ist der gemerkte Stand array('z' => gestoert 0|1, 's' => Beginn, 'g' => 0 offen,
+ * 1 gemeldet, 2 verschwiegen) oder null. Rueckgabe array(neuer Stand, Tat) mit Tat erster_lauf, stoerung, wieder, nichts.
+ * Es zaehlt nur beobachtete Zeit: Lagen zwischen zwei Aufrufen mehr als $luecke Sekunden (LoxBerry, Dienst oder Update
+ * stand), beginnt die Frist neu; eine zurueckgestellte Uhr nimmt sie mit. 't' (zuletzt beobachtet) steht nur, solange die Frist laeuft. $ab: frueher als zu dieser
+ * Unix-Zeit (Start des Dienstes, Einschalten) beginnt die Frist nicht. $gestoert null: ausgeschaltet oder angehalten -
+ * der Stand faellt still auf "in Ordnung" zurueck.
+ */
+function meld_flanke($e, $gestoert, $frist, $jetzt, $luecke = 600, $ab = 0)
+{
+    $frist = (int) $frist;
+    $jetzt = (int) $jetzt;
+    if ($gestoert === null) {
+        return array(array('z' => 0, 's' => is_array($e) && isset($e['z'], $e['s'], $e['g']) && (int) $e['z'] === 0 ? $e['s'] : $jetzt, 'g' => 0), 'nichts');
+    }
+    if (!is_array($e) || !isset($e['z'], $e['s'], $e['g'])) {
+        return array(array('z' => $gestoert ? 1 : 0, 's' => $jetzt, 'g' => $gestoert ? 2 : 0), 'erster_lauf');
+    }
+    if (!$gestoert) {
+        if ((int) $e['z'] === 0) { return array($e, 'nichts'); }
+        return array(array('z' => 0, 's' => $jetzt, 'g' => 0), (int) $e['g'] === 1 ? 'wieder' : 'nichts');
+    }
+    if ((int) $e['z'] === 0) { $e = array('z' => 1, 's' => $jetzt, 'g' => 0, 't' => $jetzt); }
+    if ((int) $e['g'] !== 0) { return array($e, 'nichts'); }
+    $t = isset($e['t']) ? (int) $e['t'] : 0;
+    if ($jetzt < $t || $jetzt < (int) $e['s']) {
+        $e['s'] = $jetzt - max(0, $t - (int) $e['s']);
+        $e['t'] = $jetzt;
+    } elseif ($jetzt - $t > (int) $luecke) {
+        $e['s'] = $jetzt;
+        $e['t'] = $jetzt;
+    }
+    if ((int) $ab > (int) $e['s'] && (int) $ab <= $jetzt) { $e['s'] = (int) $ab; }
+    if ($jetzt - (int) $e['s'] >= $frist) { return array(array('z' => 1, 's' => (int) $e['s'], 'g' => 1), 'stoerung'); }
+    if ($jetzt - (int) $e['t'] >= 60) { $e['t'] = $jetzt; }
+    return array($e, 'nichts');
+}
+
+/**
+ * Eine Warteliste bereinigen: Folgt auf eine Stoerung ihre Entwarnung ('nur_nach') oder umgekehrt, bleibt nur der spaetere
+ * Eintrag; dieselbe Meldung mit demselben Text steht nur einmal darin. 'weg' (m Meldung, a Ansage) trennt die beiden Wege.
+ */
+function meld_ueberholt(array $l)
+{
+    $aus = array();
+    $l = array_values(array_filter($l, function ($e) { return is_array($e) && isset($e['schluessel']) && is_string($e['schluessel']); }));
+    foreach ($l as $i => $e) {
+        foreach (array_slice($l, $i + 1) as $f) {
+            if (isset($f['weg']) && $f['weg'] !== (isset($e['weg']) ? $e['weg'] : '')) { continue; }
+            if (isset($f['nur_nach']) && $f['nur_nach'] === $e['schluessel']) { continue 2; }
+            if (isset($e['nur_nach']) && $e['nur_nach'] === $f['schluessel']) { continue 2; }
+            if ($e['schluessel'] === $f['schluessel'] && (isset($e['text']) ? $e['text'] : '') === (isset($f['text']) ? $f['text'] : '')) { continue 2; }
+        }
+        $aus[] = $e;
+    }
+    return $aus;
+}
+
+/** Laeuft der LoxBerry oder der Dienst ($start: Unix-Zeit seines Starts) erst seit weniger als $frist Sekunden? */
+function meld_anlauf($start = 0, $frist = 300, $jetzt = null, $laufzeit = null)
+{
+    $jetzt = $jetzt === null ? time() : (int) $jetzt;
+    if ($laufzeit === null) {
+        $u = @is_readable('/proc/uptime') ? (string) @file_get_contents('/proc/uptime') : '';
+        $laufzeit = $u === '' ? $frist : (float) $u;
+    }
+    return $laufzeit < $frist || ((int) $start > 0 && $jetzt >= (int) $start && $jetzt - (int) $start < $frist);
+}
+
+/**
+ * Merker einer Linie ("schon gemeldet"), $datei mit vollem Pfad im Datenordner. Laesst er sich dort nicht schreiben (Karte
+ * voll oder nur lesbar), fuehrt ein Ersatz im Zwischenordner, bis es wieder geht; sonst kaeme dieselbe Meldung bei jedem Lauf.
+ */
+function meld_merker_ersatz($datei)
+{
+    $datei = (string) $datei;
+    $o = realpath(dirname($datei, 2));     // /opt/loxberry kann ein Verweis sein; der Datenordner selbst darf fehlen
+    if ($o !== false) { $datei = $o . '/' . basename(dirname($datei)) . '/' . basename($datei); }
+    return rtrim(sys_get_temp_dir(), '/\\') . '/meld_merker_' . substr(md5($datei), 0, 10) . '_' . basename($datei);
+}
+
+/** $datei unter Sperre, zum Umziehen; null = es gibt sie nicht (mehr), false = ein anderer haelt sie laenger als eine Sekunde. */
+function meld_halten($datei)
+{
+    for ($i = 0; $i < 50; $i++) {
+        clearstatcache();
+        $h = is_file($datei) ? @fopen($datei, 'r') : false;
+        if ($h === false) { return null; }
+        if (DIRECTORY_SEPARATOR !== '/' || (flock($h, LOCK_EX | LOCK_NB) && fstat($h)['nlink'] > 0)) { return $h; }     // Windows sperrt auch das eigene Lesen
+        usleep(20000);
+    }
+    return false;
+}
+
+/**
+ * Ort einer Arbeitsdatei, die ueber mehrere Laeufe lebt (Warteliste, Sendesperre, Stand): $datei selbst oder, solange sie
+ * sich nicht schreiben laesst, der Ersatz im Zwischenordner mit dem letzten Inhalt. Vor jedem Oeffnen rufen.
+ */
+function meld_ort($datei)
+{
+    $ersatz = meld_merker_ersatz($datei);
+    clearstatcache();
+    $platz = is_dir(dirname($datei)) && function_exists('disk_free_space') ? @disk_free_space(dirname($datei)) : false;
+    if (($platz === false || $platz >= 65536) && (is_file($datei) ? is_writable($datei) : is_writable(dirname($datei)))) {
+        $h = meld_halten($ersatz);
+        if ($h === null) { return $datei; }
+        if ($h === false) { return $ersatz; }     // etwa der laufende Sender
+        $text = trim((string) @file_get_contents($ersatz));     // leer: es ging nie etwas hinein, die Datei gilt
+        return ($text === '' ? @unlink($ersatz) : meld_merker_schreiben($datei, $text, 0600, $h) === 'daten') ? $datei : $ersatz;
+    }
+    if (!is_file($ersatz)) {
+        $neu = $ersatz . '.' . getmypid() . '.neu';
+        $h = meld_halten($datei);     // keinen halb geschriebenen Stand mitnehmen
+        $text = (string) @file_get_contents($datei);
+        $ok = @file_put_contents($neu, $text) === strlen($text) && @chmod($neu, 0600);
+        if ($ok) { @link($neu, $ersatz); }     // nur der erste legt ihn an
+        @unlink($neu);
+        if (!$ok) { return $datei; }
+    }
+    return $ersatz;
+}
+
+/** Die Arbeitsdatei $datei offen und gesperrt (Rechte 0600), null, wenn es nicht geht. Freigeben mit fclose(). */
+function meld_auf($datei)
+{
+    for ($i = 0; $i < 9; $i++) {     // zieht sie gerade um, noch einmal
+        $f = meld_ort($datei);
+        $h = @fopen($f, $f === $datei ? 'c+' : 'r+');     // ein leer neu angelegter Ersatz gewaenne spaeter
+        $s = $h !== false && flock($h, LOCK_EX) ? fstat($h) : array('nlink' => 0);
+        clearstatcache();
+        if ($s['nlink'] > 0 && ($f !== $datei || !is_file(meld_merker_ersatz($datei)))) {     // sonst zog sie waehrend des Wartens um
+            if (($s['mode'] & 0777) !== 0600) { @chmod($f, 0600); }
+            return $h;
+        }
+        if ($h !== false) { fclose($h); }
+    }
+    return null;
+}
+
+/** Neuer Inhalt einer Arbeitsdatei aus meld_auf(); was sich nicht als JSON schreiben laesst oder keinen Platz findet, aendert nichts. Rueckgabe: gelungen? */
+function meld_fuellen($h, $inhalt)
+{
+    $text = json_encode($inhalt, JSON_INVALID_UTF8_SUBSTITUTE);
+    if ($text === false || !rewind($h)) { return false; }
+    $alt = (string) stream_get_contents($h);
+    if (rewind($h) && ftruncate($h, 0) && @fwrite($h, $text) === strlen($text) && fflush($h)) { return true; }
+    if (rewind($h) && ftruncate($h, 0)) { @fwrite($h, $alt); }
+    return false;
+}
+
+/** Dienst angehalten: alle Flanken in $datei (Schluessel => Stand von meld_flanke()) still zuruecksetzen. Rueckgabe: wie viele. */
+function meld_flanken_still($datei, $jetzt = null)
+{
+    $h = is_file(meld_ort($datei)) ? meld_auf($datei) : null;
+    if ($h === null) { return 0; }
+    $n = 0;
+    $m = json_decode((string) stream_get_contents($h), true);
+    $m = is_array($m) ? $m : array();
+    foreach ($m as $s => $alt) {
+        list($m[$s]) = meld_flanke($alt, null, 0, $jetzt === null ? time() : (int) $jetzt);
+        $n += $m[$s] !== $alt ? 1 : 0;
+    }
+    if ($n > 0) { meld_fuellen($h, $m); }
+    fclose($h);
+    return $n;
+}
+
+/**
+ * Nachholen: Die Sperre haelt eine neue Stoerung zurueck, wenn dieselbe kurz zuvor schon gemeldet war. Dauert sie laenger
+ * als die Sperre, kommt die Meldung nach deren Ende. In jedem Takt rufen, je Schluessel $s: $stand 2 = die Stoerung wird
+ * gerade gelegt, 1 = sie haelt an, 0 = keine. $ordner: Ordner von meldung_stand.json. $sperren(): array('m' => Minuten der
+ * Meldung, 'a' => Minuten der Ansage, 'ordner' => Ordner von ansage_regeln.json, 'block' => wirksamer Block, 'ansage' => ist
+ * dieser Anlass gerade zu hoeren?, 'anlass' => Haken, wenn er nicht am Anfang von $s steht); ohne Ansage nur 'm' und 'block'.
+ * Ist SignalBot oder der Haken inzwischen aus, entfaellt eine wartende Entwarnung, und eine wartende Stoerung geht auf die
+ * Ansage ueber; ist die Ansage aus, geht sie auf SignalBot ueber.
+ * Rueckgabe: '' oder die Wege ('m', 'a', 'ma'), auf denen der Eintrag jetzt mit 'weg' => Rueckgabe noch einmal zu legen ist.
+ * Im Stand steht je Schluessel unter 'o', was wartet: '<Wege>@<Zeit>' eine Stoerung (Sperre oder kein Broker), 'e@<Zeit>' eine
+ * Entwarnung, die keinen Broker fand; die bringt jeder Ruf hinaus, gleich mit welchem $s. Ohne 'o' wartet nichts.
+ */
+function meld_nachholen($s, $stand, $jetzt, $ordner, $sperren)
+{
+    $s = (string) $s;
+    $stand = (int) $stand;
+    $roh = (string) @file_get_contents(meld_ort($ordner . '/meldung_stand.json'));
+    if ($stand !== 2 && strpos($roh, '"o":') === false) { return ''; }
+    $w = strpos($roh, '"w":') !== false;
+    $min = $w || $stand > 0 ? (array) call_user_func($sperren) : array();
+    $block = isset($min['block']) ? $min['block'] : null;
+    if ($w) { meld_entwarnen($stand > 0 ? $s : '', $jetzt, array('ordner' => $ordner, 'block' => $block)); }
+    $anlass = isset($min['anlass']) ? (string) $min['anlass'] : (string) strtok($s, '|:');
+    $m_aus = $block !== null && (empty($block['ein']) || (isset($block['haken'][$anlass]) && !$block['haken'][$anlass]));
+    $a_aus = isset($min['ansage']) && !$min['ansage'] && $block !== null && meld_anlass_an($block, $anlass);
+    if ($stand === 0) { $min = array(); }
+    $ansage = array();
+    if (isset($min['a'], $min['ordner']) && ($h = @fopen(meld_ort($min['ordner'] . '/ansage_regeln.json'), 'r')) !== false) {
+        $ansage = flock($h, LOCK_SH) ? json_decode((string) stream_get_contents($h), true) : null;
+        fclose($h);
+    }
+    $erg = meld_stand_aendern(function ($st) use ($s, $stand, $jetzt, $min, $ansage, $m_aus, $a_aus) {
+        $alt = isset($st['o'][$s]) && is_string($st['o'][$s]) ? $st['o'][$s] : '';
+        if ($stand === 2 && preg_match('/^m?a?@(\d+)\z/', $alt, $t) && (int) $t[1] >= $jetzt) { return array(null, ''); }     // derselbe Auftrag noch einmal: was wartet, bleibt
+        $seit = $stand === 2 ? (int) $jetzt : (int) substr((string) strrchr($alt, '@'), 1);
+        $s0 = isset($st['s'][$s]) && is_int($st['s'][$s]) ? $st['s'][$s] : null;     // Beginn: jeder Versuch ohne Broker stellt die Zeit in 'o' neu
+        $ab = $stand === 1 && $s0 !== null ? min($seit, $s0) : $seit;
+        if ($m_aus && $stand === 1 && isset($min['a']) && strpos($alt, 'm') === 0) { $alt = 'a@' . $seit; }
+        if ($a_aus && $stand === 1 && strpos($alt, 'a') === 0) { $alt = 'm@' . $seit; }
+        $offen = '';
+        $frei = '';
+        foreach (array('m' => $st, 'a' => $ansage) as $w => $x) {
+            if (!isset($min[$w]) || ($stand === 1 && strpos($alt, $w) === false)) { continue; }
+            $z = isset($x['z'][$s]) && is_int($x['z'][$s]) ? $x['z'][$s] : $jetzt;     // eben erst gesendet ist diese Stoerung selbst
+            if ($stand === 1 && $ab > 0 && isset($x['z'][$s]) && $z >= $ab && $z <= $jetzt) { continue; }     // sie ging am Ende der Sperre doch hinaus
+            if ($stand === 1 && $w === 'm' && meld_broker_ruht($st, $jetzt)) { $offen .= $w; continue; }
+            if ($z < $jetzt && $jetzt - $z < (int) $min[$w] * 60) { $offen .= $w; } elseif ($stand === 1) { $frei .= $w; }
+        }
+        $o = isset($st['o']) && is_array($st['o']) ? $st['o'] : array();
+        $neu = array_filter(array($s => $offen !== '' ? $offen . '@' . $seit : (isset($st['w'][$s]) ? $alt : '')) + $o);
+        $selbst = $jetzt - max(isset($st['z'][$s]) ? (int) $st['z'][$s] : 0, isset($ansage['z'][$s]) ? (int) $ansage['z'][$s] : 0);
+        foreach ($selbst < 3600 || $selbst > 172800 ? array() : $neu as $x => $w) {     // Geraet entfernt; nach einer langen Auszeit sind alle alt
+            $z = max(isset($st['z'][$x]) ? (int) $st['z'][$x] : 0, isset($ansage['z'][$x]) ? (int) $ansage['z'][$x] : 0, (int) substr((string) strrchr((string) $w, '@'), 1));
+            if ($stand === 1 && (string) $x !== $s && $jetzt - $z > 172800) { unset($neu[$x]); }
+        }
+        unset($st['s'][$s]);
+        if ($stand === 1 && strpos($offen . $frei, 'm') !== false) { $st['s'][$s] = $ab; }
+        if (empty($st['s'])) { unset($st['s']); }
+        if ($neu == $o && $s0 === (isset($st['s'][$s]) ? $st['s'][$s] : null)) { return array(null, $frei); }
+        $st['o'] = $neu;
+        if (!$neu) { unset($st['o']); }
+        return array($st, $frei);
+    }, array('ordner' => $ordner));
+    return $erg === null ? '' : $erg[0];
+}
+
+/**
+ * Blieb auf einen Auftrag an die Bruecke die Antwort aus, kommt er noch einmal mit $seit, der Zeit des ersten Versuchs. Rueckgabe:
+ * die Wege ('', 'a', 'm', 'ma'), auf denen $s seither schon hinausging oder wartet; die bleiben beim neuen Versuch aus.
+ */
+function meld_seither($s, $seit, $ordner, $jetzt = null)
+{
+    $erg = '';
+    $jetzt = $jetzt === null ? time() : (int) $jetzt;
+    foreach ((int) $seit > 0 ? array('m' => '/meldung_stand.json', 'a' => '/ansage_regeln.json') : array() as $w => $f) {
+        $st = json_decode((string) @file_get_contents(meld_ort($ordner . $f)), true);
+        $z = array(isset($st['z'][$s]) ? $st['z'][$s] : 0);
+        if ($w === 'm') {
+            $o = isset($st['o'][$s]) ? explode('@', $st['o'][$s] . '@') : array('', 0);
+            $z[] = isset($st['w'][$s][3]) ? $st['w'][$s][3] : 0;
+        }
+        if (strpos($o[0], $w) !== false) { $z[] = $o[1]; }
+        foreach ($z as $t) { if ($t >= $seit && $t <= $jetzt && strpos($erg, $w) === false) { $erg .= $w; } }
+    }
+    return $erg;
+}
+
+/**
+ * Nach einer Aenderung der Geraeteliste gehen Sperren und Wartendes mit dem Geraet an seine neue Nummer; was einem entfernten
+ * gehoerte, faellt weg. $vorher und $nachher: Nummer => Adresse. $k wie meld_regel_senden(). In den Schluesseln steht die Nummer
+ * an zweiter Stelle hinter $trenner.
+ */
+function meld_umziehen(array $vorher, array $nachher, array $k, $trenner = '|')
+{
+    if ($vorher === $nachher) { return; }
+    $wo = array_flip($nachher);
+    $karte = array_fill_keys(array_keys($vorher + $nachher), 0);
+    foreach ($vorher as $n => $a) { $karte[$n] = isset($nachher[$n]) && $nachher[$n] === $a ? $n : (isset($wo[$a]) ? $wo[$a] : 0); }
+    $um = function ($st) use ($karte, $trenner) {
+        $neu = $st;
+        foreach (array('z', 'g', 'o', 'w', 's') as $f) {
+            unset($neu[$f]);
+            foreach (isset($st[$f]) ? (array) $st[$f] : array() as $s => $x) {
+                $t = explode($trenner, (string) $s);
+                if (isset($t[1], $karte[$t[1]])) { $t[1] = $karte[$t[1]]; }
+                if (!isset($t[1]) || $t[1] !== 0) { $neu[$f][implode($trenner, $t)] = $x; }
+            }
+        }
+        return array($neu == $st ? null : $neu, null);
+    };
+    meld_stand_aendern($um, $k);
+    if (function_exists('ansage_stand_aendern')) { ansage_stand_aendern($um, $k); }
+}
+
+/** Fand der letzte Versuch vor weniger als fuenf Minuten keinen Broker ('n' im Stand)? Dann noch keinen neuen. */
+function meld_broker_ruht(array $st, $jetzt)
+{
+    return isset($st['n']) && is_int($st['n']) && $jetzt >= $st['n'] && $jetzt - $st['n'] < 300;
+}
+
+/**
+ * Entwarnungen, die keinen Broker fanden, in einer Nachricht nachreichen: 'w' im Stand, Schluessel der Stoerung => array(Thema,
+ * Text, Anlass, Zeit). Sie gelten einen Tag; die der Stoerung $neu, die eben wieder begonnen hat, entfaellt. $k wie
+ * meld_mqtt_senden(), dazu 'block': der wirksame Block, nach dem sie sich richten.
+ */
+function meld_entwarnen($neu, $jetzt, array $k)
+{
+    $k += array('jetzt' => function () use ($jetzt) { return $jetzt; });
+    $b = isset($k['block']) ? $k['block'] : null;
+    $erg = meld_stand_aendern(function ($st) use ($neu, $jetzt, $b) {
+        $alle = isset($st['w']) && is_array($st['w']) ? $st['w'] : array();
+        $w = array_filter($alle, function ($e) use ($jetzt, $b) {
+            return is_array($e) && count($e) === 4 && abs($jetzt - (int) $e[3]) < 86400 && ($b === null || meld_anlass_an($b, $e[2]));
+        });
+        if (isset($w[$neu])) { $st['g'][$neu] = 1; }     // gemeldet, die Entwarnung steht noch aus
+        unset($w[$neu]);
+        $ruht = meld_broker_ruht($st, $jetzt);
+        if ($ruht && count($w) === count($alle)) { return array(null, array()); }
+        foreach (array_keys($ruht ? array_diff_key($alle, $w) : $alle) as $x) {
+            if (isset($st['o'][$x]) && strpos((string) $st['o'][$x], 'e@') === 0) { unset($st['o'][$x]); }
+        }
+        $st['w'] = $ruht ? $w : array();
+        foreach (array('o', 'w') as $f) { if (empty($st[$f])) { unset($st[$f]); } }
+        return array($st, $ruht ? array() : $w);
+    }, $k);
+    $w = $erg === null ? array() : $erg[0];
+    if (!$w) { return; }
+    $q = meld_mqtt_senden((string) reset($w)[0], (string) json_encode(array('text' => meld_kuerzen(implode("\n", array_column($w, 1)), MELD_TEXT_MAX),
+        'dringend' => 0, 'anlass' => implode(',', array_unique(array_column($w, 2))), 'zeit' => $jetzt), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), $k);
+    meld_letzte_merken($q, count($w), $k);
+    if ($q['lage'] === 'kein_broker') { meld_stand_aendern(function ($st) use ($w, $jetzt) { return array(meld_entwarnung_merken($st, $w, $jetzt), null); }, $k); }
+}
+
+function meld_entwarnung_merken(array $st, array $w, $jetzt)
+{
+    foreach ($w as $x => $e) {
+        if (isset($st['o'][$x])) { $st['g'][$x] = 1; continue; }     // die Stoerung ist schon wieder da
+        $st['w'][$x] = $e;
+        $st['o'][$x] = 'e@' . $e[3];
+    }
+    $st['n'] = $jetzt;
+    return $st;
+}
+
+/** Inhalt des Merkers, '' ohne Merker. */
+function meld_merker_lesen($datei)
+{
+    $ersatz = meld_merker_ersatz($datei);
+    clearstatcache();
+    $h = meld_halten($ersatz);
+    $text = $h === null ? false : @file_get_contents($ersatz);
+    if ($text === false) { return is_file($datei) ? trim((string) @file_get_contents($datei)) : ''; }
+    $text = trim($text);
+    if ($h === false) { return $text; }
+    $rechte = @fileperms($ersatz);
+    meld_merker_schreiben($datei, $text, $rechte === false ? 0644 : $rechte & 0777, $h);
+    return $text;
+}
+
+/** Schreibt den Merker, '' loescht ihn. Rueckgabe: wo er jetzt steht - 'daten', 'ersatz' oder '' (nirgends). */
+function meld_merker_schreiben($datei, $text, $rechte = 0644, $h = null)
+{
+    $text = trim((string) $text);
+    $ersatz = meld_merker_ersatz($datei);
+    clearstatcache();
+    if ($h === null) { $h = meld_halten($ersatz); }
+    foreach (array('daten' => $datei, 'ersatz' => $ersatz) as $wo => $ziel) {
+        if ($wo === 'daten' && $text === '') {
+            $ok = !is_file($ziel) || @unlink($ziel);
+        } else {
+            $neu = $ziel . '.' . getmypid() . '.neu';
+            $ok = is_dir(dirname($ziel)) && @file_put_contents($neu, $text) === strlen($text) && @chmod($neu, $rechte) && @rename($neu, $ziel);
+            if (!$ok) { @unlink($neu); }
+        }
+        if ($ok) {
+            if ($wo === 'daten' && is_file($ersatz)) { @unlink($ersatz); }
+            return $wo;
+        }
+    }
+    return '';
+}
+
+}
+
 if (!function_exists('meld_fassung')) {
 
-if (!defined('MELD_FASSUNG')) { define('MELD_FASSUNG', '1.0.0'); }
+if (!defined('MELD_FASSUNG')) { define('MELD_FASSUNG', '1.1.0'); }
 if (!defined('MELD_WURZEL')) { define('MELD_WURZEL', 'haus/meldung'); }
 if (!defined('MELD_QUITTUNG_FRIST')) { define('MELD_QUITTUNG_FRIST', 5); }
 if (!defined('MELD_JE_STUNDE')) { define('MELD_JE_STUNDE', 10); }
@@ -312,23 +687,25 @@ function meld_ordner_ok($o)
 
 /**
  * Der Ordnername der Linie: $k['plugin'], sonst die SDK-Konstante LBPPLUGINDIR, sonst der letzte Teil des Datenordners ($k['ordner'] = data/plugins/<ordner>),
- * sonst der Ordner dieser Datei, wenn sie in einem Plugin-Baum liegt (.../plugins/<ordner>/meldung.php). '' = keiner.
+ * sonst der Ordner dieser Datei, wenn sie in einem Plugin-Baum liegt (.../plugins/<ordner>/meldung.php). Immer klein
+ * geschrieben, auch wenn der Ordner es nicht ist (Midea2Lox). '' = keiner.
  */
 function meld_ordner(array $k)
 {
-    if (isset($k['plugin']) && meld_ordner_ok($k['plugin'])) { return $k['plugin']; }
+    $klein = function ($o) { return is_string($o) ? strtolower($o) : ''; };
+    if (isset($k['plugin']) && meld_ordner_ok($klein($k['plugin']))) { return $klein($k['plugin']); }
     /* Die Konstante des LoxBerry-SDK (Ordnername), wenn die Linie es geladen hat. Gemessen 24.11.2026: MarstekVenus legt
      * ihren Datenordner als data/plugins/<ordner>.verlauf an - daraus allein ergibt sich kein Absender. */
-    if (defined('LBPPLUGINDIR') && meld_ordner_ok((string) constant('LBPPLUGINDIR'))) { return (string) constant('LBPPLUGINDIR'); }
+    if (defined('LBPPLUGINDIR') && meld_ordner_ok($klein((string) constant('LBPPLUGINDIR')))) { return $klein((string) constant('LBPPLUGINDIR')); }
     if (isset($k['ordner']) && is_string($k['ordner']) && $k['ordner'] !== '') {
         $o = basename(rtrim(str_replace('\\', '/', $k['ordner']), '/'));
         /* Ein Ordnername traegt nie einen Punkt; MarstekVenus legt ihren Datenordner als <ordner>.verlauf an (gemessen
          * 24.11.2026) - dann gilt der Teil vor dem ersten Punkt. */
         if (strpos($o, '.') !== false) { $o = (string) substr($o, 0, (int) strpos($o, '.')); }
-        if (meld_ordner_ok($o) && basename(dirname(rtrim(str_replace('\\', '/', $k['ordner']), '/'))) === 'plugins') { return $o; }
+        if (meld_ordner_ok($klein($o)) && basename(dirname(rtrim(str_replace('\\', '/', $k['ordner']), '/'))) === 'plugins') { return $klein($o); }
     }
     $d = str_replace('\\', '/', __DIR__);
-    if (basename(dirname($d)) === 'plugins' && meld_ordner_ok(basename($d))) { return basename($d); }
+    if (basename(dirname($d)) === 'plugins' && meld_ordner_ok($klein(basename($d)))) { return $klein(basename($d)); }
     return '';
 }
 
@@ -348,23 +725,13 @@ function meld_stand_aendern($f, array $k)
 {
     $d = isset($k['ordner']) && is_string($k['ordner']) ? $k['ordner'] : '';
     if ($d === '' || !is_dir($d)) { return null; }
-    $p = $d . '/meldung_stand.json';
-    $h = @fopen($p, 'c+');
-    if ($h === false) { return null; }
-    if (!flock($h, LOCK_EX)) { fclose($h); return null; }
+    $h = meld_auf($d . '/meldung_stand.json');
+    if ($h === null) { return null; }
     $s = json_decode((string) stream_get_contents($h), true);
     $s = is_array($s) ? $s : array();
     list($neu, $erg) = call_user_func($f, $s);
-    $ok = true;
-    if ($neu !== null) {
-        rewind($h);
-        ftruncate($h, 0);
-        $ok = fwrite($h, (string) json_encode($neu)) !== false;
-        fflush($h);
-    }
-    flock($h, LOCK_UN);
+    $ok = $neu === null || meld_fuellen($h, $neu);
     fclose($h);
-    @chmod($p, 0600);
     return $ok ? array($erg) : null;
 }
 
@@ -373,21 +740,62 @@ function meld_letzte_merken(array $q, $anzahl, array $k, $test = false)
 {
     $d = isset($k['ordner']) && is_string($k['ordner']) ? $k['ordner'] : '';
     if ($d === '' || !is_dir($d)) { return false; }
-    $p = $d . '/meldung_letzte.json';
     $js = json_encode(array('zeit' => meld_jetzt($k), 'lage' => (string) $q['lage'], 'grund' => (string) $q['grund'],
                             'anzahl' => (int) $anzahl, 'test' => $test ? 1 : 0));
-    $tmp = $p . '.tmp' . getmypid();
-    if (@file_put_contents($tmp, $js) === false) { return false; }
-    @chmod($tmp, 0600);
-    return @rename($tmp, $p);
+    return meld_merker_schreiben($d . '/meldung_letzte.json', $js, 0600) !== '';
 }
 
 function meld_letzte(array $k)
 {
     $d = isset($k['ordner']) && is_string($k['ordner']) ? $k['ordner'] : '';
-    if ($d === '' || !is_file($d . '/meldung_letzte.json')) { return null; }
-    $j = json_decode((string) @file_get_contents($d . '/meldung_letzte.json'), true);
+    $j = $d === '' ? null : json_decode(meld_merker_lesen($d . '/meldung_letzte.json'), true);
     return (is_array($j) && isset($j['zeit'], $j['lage'])) ? $j : null;
+}
+
+/**
+ * Benachrichtigung des LoxBerry ablegen, $felder wie bei notify_ext(). Die reicht sie per HTTP an den Webserver weiter und
+ * verschweigt, wenn er sie nicht annimmt. Mit $ordner (Datenordner der Linie) wartet sie dann in glocke_warte.json, und
+ * meld_glocke(null, $ordner, <Pfad von loxberry_log.php>) im regelmaessigen Lauf versucht es wieder; ohne $ordner bleibt das
+ * dem Rufer. Rueckgabe: abgelegt oder vorgemerkt. Blieb nur die Antwort aus, gilt sie als abgelegt. Dauer: hoechstens 16 Sekunden.
+ */
+function meld_glocke($felder, $ordner = '', $sdk = '', $ablegen = 'notify_ext')
+{
+    $l = array();
+    $um = function ($f) use (&$l, $ordner) {     // die Liste lesen, aendern, schreiben; gesperrt ist sie nur dabei, nie waehrend des Versands
+        if ($ordner === '') { $l = $f($l); return true; }
+        $h = @fopen($ordner, 'r');
+        if ($h !== false) { flock($h, LOCK_EX); }
+        $vor = json_decode(meld_merker_lesen($ordner . '/glocke_warte.json'), true);
+        $vor = is_array($vor) ? array_values(array_filter($vor, 'is_array')) : array();
+        $l = array_slice($f($vor), -20);
+        $ok = $l === $vor || meld_merker_schreiben($ordner . '/glocke_warte.json', $l ? json_encode($l, JSON_INVALID_UTF8_SUBSTITUTE) : '', 0600) !== '';
+        if ($h !== false) { fclose($h); }
+        return $ok;
+    };
+    $ok = $um(function ($l) use ($felder) { return $felder === null ? $l : array_merge($l, array($felder)); });
+    if (!$ok) { return meld_glocke($felder, '', $sdk, $ablegen); }
+    if ($l && !is_callable($ablegen) && $sdk !== '' && is_file($sdk)) { require_once $sdk; }
+    $fremd = !isset($GLOBALS['lbpplugindir']);     // ohne diese Variable gilt sie als Meldung des Systems, nicht des Plugins
+    $frist = ini_set('default_socket_timeout', '8');     // die Rufer brechen nach 20 bis 60 Sekunden ab
+    $bis = microtime(true) + 8;
+    $weg = true;
+    while ($weg && $l && is_callable($ablegen) && microtime(true) < $bis) {
+        $e = null;     // erst aus der Liste, dann hinaus: ein Abbruch verdoppelt nichts
+        if (!$um(function ($l) use (&$e) { $e = array_shift($l); return $l; }) || $e === null) { break; }
+        if ($fremd && isset($e['PACKAGE'])) { $GLOBALS['lbpplugindir'] = $e['PACKAGE']; }
+        error_clear_last();
+        try {
+            @call_user_func($ablegen, $e);
+            $f = error_get_last();
+            $weg = $f === null || strpos($f['message'], 'ajax-notification-handler') === false || preg_match('/HTTP request failed!\s*\z/', $f['message']) === 1;
+        } catch (Throwable $x) {     // etwa eine unlesbare general.json
+            $weg = false;
+        }
+        if (!$weg) { $ok = $um(function ($l) use ($e) { return array_merge(array($e), $l); }); }
+    }
+    if ($frist !== false) { ini_set('default_socket_timeout', $frist); }
+    if ($fremd) { unset($GLOBALS['lbpplugindir']); }
+    return $ordner === '' ? !$l : $ok;
 }
 
 /** Sieht der Text wie ein Zugangsdatum aus? Dann wird er nicht gesendet. */
@@ -400,7 +808,8 @@ function meld_text_geheim($text)
 /** Text auf hoechstens $n Zeichen kuerzen (UTF-8, ohne mbstring). */
 function meld_kuerzen($s, $n)
 {
-    if (preg_match_all('/./us', (string) $s, $m) === false) { return ''; }
+    if (preg_match('//u', (string) $s) !== 1) { $s = htmlspecialchars_decode(htmlspecialchars((string) $s, ENT_NOQUOTES | ENT_SUBSTITUTE, 'UTF-8'), ENT_NOQUOTES); }
+    preg_match_all('/./us', (string) $s, $m);
     if (count($m[0]) <= $n) { return (string) $s; }
     return implode('', array_slice($m[0], 0, max(0, $n - 1))) . '…';
 }
@@ -571,9 +980,10 @@ function meld_regel_senden(array $eintraege, array $b, array $k)
     $thema = meld_thema($k);
     if ($thema === '') { $aus['regel'] = 'ORDNER'; return $aus; }
     $gueltig = array();
-    foreach ($eintraege as $e) {
+    foreach (function_exists('meld_ueberholt') ? meld_ueberholt($eintraege) : $eintraege as $e) {
         if (!is_array($e) || !isset($e['schluessel'], $e['text']) || !is_string($e['schluessel']) || !is_string($e['text'])) { continue; }
         if (array_key_exists('meldung', $e) && $e['meldung'] === false) { continue; }
+        if (isset($e['weg']) && strpos((string) $e['weg'], 'm') === false) { continue; }
         if (trim($e['text']) === '') { continue; }
         $a = meld_anlass_von($e);
         if (!meld_anlass_an($b, $a)) { $aus['einzeln'][$e['schluessel']] = 'HAKEN'; continue; }
@@ -593,11 +1003,14 @@ function meld_regel_senden(array $eintraege, array $b, array $k)
         $st['b'] = array_values(array_filter($st['b'], function ($t) use ($jetzt) { return is_int($t) && $jetzt - $t < 3600 && $t <= $jetzt; }));
         $einzeln = array();
         $wahl = array();
+        $beginn = array();
         foreach ($gueltig as $e) {
             $s = $e['schluessel'];
             $sp = (isset($e['sperre_min']) && is_int($e['sperre_min']) && $e['sperre_min'] >= 0) ? $e['sperre_min'] : $sperre;
+            if (isset($e['sperre_max'])) { $sp = min($sp, (int) $e['sperre_max']); }
             if (isset($e['nur_nach']) && is_string($e['nur_nach']) && empty($st['g'][$e['nur_nach']])) { $einzeln[$s] = 'NUR_NACH'; continue; }
-            if ($sp > 0 && isset($st['z'][$s]) && is_int($st['z'][$s]) && $jetzt - $st['z'][$s] < $sp * 60) { $einzeln[$s] = 'SPERRE'; continue; }
+            // Eine Entwarnung folgt nur auf eine gesendete Stoerung, deren Sperre gilt schon; eine zurueckgestellte Uhr sperrt nicht.
+            if ($sp > 0 && !isset($e['nur_nach']) && isset($st['z'][$s]) && is_int($st['z'][$s]) && $jetzt >= $st['z'][$s] && $jetzt - $st['z'][$s] < $sp * 60) { $einzeln[$s] = 'SPERRE'; continue; }
             $einzeln[$s] = '';
             $wahl[] = $e;
         }
@@ -612,6 +1025,8 @@ function meld_regel_senden(array $eintraege, array $b, array $k)
         foreach ($wahl as $e) {
             $st['z'][$e['schluessel']] = $jetzt;
             $st['g'][$e['schluessel']] = 1;
+            if (isset($st['s'][$e['schluessel']])) { $beginn[$e['schluessel']] = $st['s'][$e['schluessel']]; unset($st['s'][$e['schluessel']]); }
+            if (isset($st['w'][$e['schluessel']])) { unset($st['w'][$e['schluessel']], $st['o'][$e['schluessel']]); }     // wieder gestoert: die alte Entwarnung entfaellt
             if (isset($e['nur_nach']) && is_string($e['nur_nach'])) { unset($st['g'][$e['nur_nach']]); }
             if (!empty($e['dringend'])) { $dringend = true; }
             $texte[] = $e;
@@ -620,7 +1035,8 @@ function meld_regel_senden(array $eintraege, array $b, array $k)
         $st['r'] = 0;
         $st['b'][] = $jetzt;
         foreach ($st['z'] as $s => $t) { if (!is_int($t) || $jetzt - $t > 86400 * 2) { unset($st['z'][$s]); } }
-        return array($st, array($einzeln, $texte, $dringend, $zurueck, false));
+        if (empty($st['s'])) { unset($st['s']); }
+        return array($st, array($einzeln, $texte, $dringend, $zurueck, false, $beginn));
     }, $k);
     if ($erg === null) {
         foreach ($gueltig as $e) { $aus['einzeln'][$e['schluessel']] = 'STAND'; }
@@ -641,6 +1057,22 @@ function meld_regel_senden(array $eintraege, array $b, array $k)
                                   'zeit' => $jetzt), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     $aus['q'] = meld_mqtt_senden($thema, (string) $nutzlast, $k);
     meld_letzte_merken($aus['q'], count($aus['anlaesse']), $k);
+    if ($aus['q']['lage'] === 'kein_broker') {
+        $beginn = $erg[0][5];
+        meld_stand_aendern(function ($st) use ($texte, $jetzt, $thema, $beginn) {
+            $w = array();
+            foreach ($texte as $e) {
+                $s = $e['schluessel'];
+                if (isset($e['nur_nach'])) { $w[(string) $e['nur_nach']] = array($thema, trim($e['text']), $e['anlass'], $jetzt); continue; }
+                if (!isset($st['z'][$s]) || $st['z'][$s] !== $jetzt) { continue; }
+                unset($st['z'][$s], $st['g'][$s]);
+                if (isset($beginn[$s])) { $st['s'][$s] = $beginn[$s]; }
+                $st['o'][$s] = isset($st['o'][$s]) && strpos($st['o'][$s], 'a') !== false ? 'ma' . strrchr($st['o'][$s], '@') : 'm@' . $jetzt;
+            }
+            array_pop($st['b']);     // und zaehlt nicht auf die Bremse
+            return array(meld_entwarnung_merken($st, $w, $jetzt), null);
+        }, $k);
+    }
     return $aus;
 }
 
@@ -758,6 +1190,7 @@ function meld_selbsttest()
     $pruef('ordner mit zusatz', meld_ordner(array('ordner' => '/opt/loxberry/data/plugins/marstekvenus.verlauf')), 'marstekvenus');
     $pruef('ordner ausdruecklich', meld_ordner(array('plugin' => 'zigbee2mqttng')), 'zigbee2mqttng');
     $pruef('ordner ungueltig', meld_ordner(array('plugin' => 'A B')), '');
+    $pruef('ordner gross', array(meld_thema(array('plugin' => 'Midea2Lox')), meld_ordner(array('ordner' => '/opt/loxberry/data/plugins/Midea2Lox'))), array('haus/meldung/midea2lox', 'midea2lox'));
     // Geheimnisse
     $pruef('geheim token', meld_text_geheim('Adresse ?token=abc123'), true);
     $pruef('geheim ghp', meld_text_geheim('gh' . 'p_ABCDEFGH1234'), true);
@@ -842,13 +1275,363 @@ function meld_selbsttest()
     $kn = meld_sicherung_knoten($an);
     $pruef('sicherung gueltig', call_user_func($kn['pruefen'], $bl), array());
     $pruef('sicherung ungueltig', count(call_user_func($kn['pruefen'], array('ein' => 1))), 2);
+    // Flanke: array(Zeit, gestoert, erwartete Tat); dazwischen steht der Stand wie in der Datei der Linie
+    $folge = function (array $schritte, $frist, $e = array('z' => 0, 's' => 0, 'g' => 0), $luecke = 600) {
+        $aus = array();
+        foreach ($schritte as $x) {
+            list($e, $tat) = meld_flanke($e, $x[1], $frist, $x[0], $luecke);
+            $e = json_decode((string) json_encode($e), true);
+            $aus[] = $tat;
+        }
+        return array($aus, $e);
+    };
+    $takt = function ($von, $bis, $gest) { $a = array(); for ($t = $von; $t <= $bis; $t += 60) { $a[] = array($t, $gest); } return $a; };
+    $pruef('flanke erster lauf gestoert', $folge(array(array(1000, true), array(9000, true), array(9060, false)), 0, null)[0], array('erster_lauf', 'nichts', 'nichts'));
+    $pruef('flanke ohne frist', $folge(array(array(1000, true), array(1060, true), array(1120, false)), 0)[0], array('stoerung', 'nichts', 'wieder'));
+    $r = $folge($takt(1000, 2800, true), 1800);
+    $pruef('flanke nach frist genau einmal', array(array_count_values($r[0]), end($r[0]), $r[1]), array(array('nichts' => 30, 'stoerung' => 1), 'stoerung', array('z' => 1, 's' => 1000, 'g' => 1)));
+    $r = $folge(array_merge($takt(1000, 1600, true), array(array(1660, false)), $takt(1720, 3400, true)), 1800);
+    $pruef('flanke unterbrochen', array_count_values($r[0]), array('nichts' => count($r[0])));
+    $r = $folge(array_merge($takt(1000, 1300, true), $takt(90000, 91740, true)), 1800);
+    $pruef('flanke auszeit zaehlt nicht', array_count_values($r[0]), array('nichts' => count($r[0])));
+    $pruef('flanke auszeit, dann volle frist', $folge(array_merge($takt(1000, 1300, true), $takt(90000, 91800, true)), 1800)[1]['s'], 90000);
+    $pruef('flanke alter stand ohne t', $folge(array(array(50000, true)), 1800, array('z' => 1, 's' => 1000, 'g' => 0)), array(array('nichts'), array('z' => 1, 's' => 50000, 'g' => 0, 't' => 50000)));
+    $pruef('flanke uhr zurueck', $folge(array(array(5000, true), array(2000, true), array(2060, true)), 1800)[1]['s'], 2000);
+    $r = array();
+    foreach (array(8, 90, 3600) as $weg) {
+        $schritte = array_merge($takt(100000, 101200, true), $takt(101200 - $weg, 102400 - $weg, true));
+        $r[] = array_count_values($folge($schritte, 1800)[0])['stoerung'];
+    }
+    $pruef('flanke uhr zurueck behaelt die Frist', $r, array(1, 1, 1));
+    $pruef('flanke gemeldet uebersteht auszeit', $folge(array(array(90000, true), array(90060, false)), 0, array('z' => 1, 's' => 1000, 'g' => 1))[0], array('nichts', 'wieder'));
+    $pruef('flanke langer takt', $folge(array(array(1000, true), array(4600, true)), 1800, array('z' => 0, 's' => 0, 'g' => 0), 10800)[0], array('nichts', 'stoerung'));
+    $pruef('flanke frueheste zeit', array(meld_flanke(array('z' => 1, 's' => 1000, 'g' => 0, 't' => 1100), true, 120, 1150, 600, 1100)[1],
+           meld_flanke(array('z' => 1, 's' => 1000, 'g' => 0, 't' => 1100), true, 120, 1150)[1], meld_flanke(array('z' => 1, 's' => 1000, 'g' => 0, 't' => 1200), true, 120, 1220, 600, 1100)[1],
+           meld_flanke(array('z' => 1, 's' => 1000, 'g' => 0, 't' => 1100), true, 120, 1150, 600, 9999)[1]),
+           array('nichts', 'stoerung', 'stoerung', 'stoerung'));
+    $pruef('flanke ohne aussage', array(meld_flanke(array('z' => 1, 's' => 1000, 'g' => 1), null, 0, 2000), meld_flanke(null, null, 0, 2000), meld_flanke(array('z' => 0, 's' => 5, 'g' => 0), null, 0, 2000)),
+           array(array(array('z' => 0, 's' => 2000, 'g' => 0), 'nichts'), array(array('z' => 0, 's' => 2000, 'g' => 0), 'nichts'), array(array('z' => 0, 's' => 5, 'g' => 0), 'nichts')));
+    // Warteliste
+    $w = function (array $l) { return implode(' ', array_map(function ($e) { return $e['schluessel'] . (isset($e['text']) ? $e['text'] : ''); }, meld_ueberholt($l))); };
+    $st = array('schluessel' => 'aus|a', 'text' => '1');
+    $wi = array('schluessel' => 'wieder|aus|a', 'text' => '2', 'nur_nach' => 'aus|a');
+    $pruef('warteliste', array($w(array($st, $wi)), $w(array($wi, $st)), $w(array($st, array('text' => '3') + $st)), $w(array($st, $st)), $w(array($st, array('schluessel' => 'aus|b', 'text' => '4'), $wi)),
+           $w(array($st + array('weg' => 'm'), $wi + array('weg' => 'a')))), array('wieder|aus|a2', 'aus|a1', 'aus|a1 aus|a3', 'aus|a1', 'aus|b4 wieder|aus|a2', 'aus|a1 wieder|aus|a2'));
+    $start = $uhr;
+    $e1 = array('schluessel' => 'ausfall|takt', 'text' => 'Weg.');
+    $e2 = array('schluessel' => 'wieder|ausfall|takt', 'text' => 'Da.', 'nur_nach' => 'ausfall|takt');
+    $folge = array();
+    foreach (array(array(0, $e1), array(5, $e2), array(20, $e1), array(61, $e1), array(63, $e2)) as $x) {
+        $uhr = $start + $x[0] * 60;
+        $r = meld_regel_senden(array($x[1]), $bl, $k);
+        $folge[] = $r['einzeln'][$x[1]['schluessel']];
+    }
+    $uhr = $start + 1800;
+    $r = meld_regel_senden(array($e1), $bl, $k);
+    $folge[] = $r['einzeln'][$e1['schluessel']];
+    $uhr = $start;
+    $pruef('entwarnung ohne sperre, uhr zurueck', $folge, array('', '', 'SPERRE', '', '', ''));
+    $vor = count($gesendet);
+    $r = meld_regel_senden(array(array('schluessel' => 'ausfall|weg', 'text' => 'Weg.'), array('schluessel' => 'wieder|weg', 'text' => 'Wieder da.', 'nur_nach' => 'ausfall|weg')), $bl, $k);
+    $pruef('erledigt vor dem senden', array(count($gesendet) - $vor, $r['einzeln']), array(0, array('wieder|weg' => 'NUR_NACH')));
+    $pruef('anlauf', array(meld_anlauf(0, 300, 5000, 299), meld_anlauf(0, 300, 5000, 300), meld_anlauf(4800, 300, 5000, 9999), meld_anlauf(4700, 300, 5000, 9999), meld_anlauf(6000, 300, 5000, 9999)),
+           array(true, false, true, false, false));
     // MQTT-Paket
     $pk = meld_mqtt_bauen(0x30, str_repeat('a', 300));
     $p = meld_mqtt_paket($pk);
     $pruef('paket lang', array($p[0], strlen($p[1]), $p[2]), array(0x30, 300, ''));
     $pruef('paket halb', meld_mqtt_paket(substr($pk, 0, 10)), null);
-    $pruef('kuerzen', meld_kuerzen('äöüß', 3), 'äö…');
-    foreach (array('meldung_stand.json', 'meldung_letzte.json') as $x) { @unlink($daten . '/' . $x); }
+    $pruef('kuerzen', array(meld_kuerzen('äöüß', 3), meld_kuerzen("Grün \xfc <&", 99)), array('äö…', "Grün \u{FFFD} <&"));
+    $mf = $daten . '/merkerprobe/gemeldet';
+    $me = meld_merker_ersatz($mf);
+    $ml = array(meld_merker_lesen($mf), meld_merker_schreiben($mf, 'a1'), is_file($me), meld_merker_lesen($mf));
+    @mkdir($daten . '/merkerprobe');
+    $ml[] = meld_merker_lesen($mf);
+    $ml[] = is_file($me);
+    $ml[] = is_file($mf);
+    $ml[] = meld_merker_schreiben($mf, "a2\n");
+    $ml[] = meld_merker_lesen($mf);
+    $ml[] = meld_merker_schreiben($mf, '');
+    $ml[] = is_file($mf);
+    $ml[] = count((array) glob($daten . '/merkerprobe/*'));
+    @rmdir($daten . '/merkerprobe');
+    $ml[] = meld_merker_schreiben($mf, '');
+    $ml[] = is_file($me);
+    $pruef('merker mit ersatz', $ml, array('', 'ersatz', true, 'a1', 'a1', false, true, 'daten', 'a2', 'daten', false, 0, 'daten', false));
+    $mr = array();
+    foreach (array(0600, 0640) as $r) {
+        meld_merker_schreiben($mf, 'a1', $r);
+        @mkdir($daten . '/merkerprobe');
+        meld_merker_lesen($mf);
+        clearstatcache();
+        $mr[] = is_file($mf) && !is_file($me) ? fileperms($mf) & 0777 : 'fehlt';
+        meld_merker_schreiben($mf, 'a1', $r);
+        clearstatcache();
+        $mr[] = fileperms($mf) & 0777;
+        meld_merker_schreiben($mf, '');
+        @rmdir($daten . '/merkerprobe');
+    }
+    file_put_contents($me, '{"alt":1}');
+    $mo = array(meld_ort($mf) === $me, file_get_contents($me));
+    meld_merker_schreiben($mf, '');
+    @unlink($me);
+    $mo[] = meld_ort($mf) === $me && is_file($me);
+    file_put_contents($me, '{"neu":2}');
+    @mkdir($daten . '/merkerprobe');
+    $mo[] = meld_ort($mf) === $mf && !is_file($me);
+    $mo[] = file_get_contents($mf);
+    $mo[] = meld_ort($mf . '2') === $mf . '2' && !is_file($mf . '2');
+    meld_merker_schreiben($mf, '');
+    @rmdir($daten . '/merkerprobe');
+    @mkdir($daten . '/merkerprobe');
+    file_put_contents($mf, 'gut');
+    file_put_contents($me, '');
+    $mo[] = meld_ort($mf) === $mf && !is_file($me);
+    $mh = meld_auf($mf);
+    $mo[] = array(stream_get_contents($mh), meld_fuellen($mh, array('x' => INF)), rewind($mh), stream_get_contents($mh), meld_fuellen($mh, array(1)));
+    fclose($mh);
+    $mo[] = file_get_contents($mf);
+    meld_merker_schreiben($mf, '');
+    @rmdir($daten . '/merkerprobe');
+    $pruef('ort einer Arbeitsdatei', $mo, array(true, '{"alt":1}', true, true, '{"neu":2}', true, true, array('gut', false, true, 'gut', true), '[1]'));
+    $pruef('merker behaelt die Rechte', array($mr[0], $mr[2]), array($mr[1], $mr[3]));
+    // Nachholen: array(Minute, Stand, wird gelegt); Meldung sperrt 60, Ansage 30 Minuten
+    $ar = function ($z) use ($daten, $start) { file_put_contents($daten . '/ansage_regeln.json', json_encode(array('z' => array('ausfall|nach' => $start + $z * 60)))); };
+    $sperren = function () use ($daten) { return array('m' => 60, 'a' => 30, 'ordner' => $daten); };
+    $en = array('schluessel' => 'ausfall|nach', 'text' => 'Weg.');
+    $lauf = function (array $schritte, $basis) use (&$uhr, $en, $bl, $k, $daten, $sperren) {
+        $aus = array();
+        foreach ($schritte as $x) {
+            $uhr = $basis + $x[0] * 60;
+            $w = meld_nachholen('ausfall|nach', $x[1], $uhr, $daten, $sperren);
+            $e = $w !== '' ? $en + array('weg' => $w) : ($x[1] === 2 ? $en : null);
+            $r = $e ? meld_regel_senden(array($e), $bl, $k) : null;
+            $aus[] = !$e ? '.' : $w . (isset($r['einzeln']['ausfall|nach']) ? '/' . $r['einzeln']['ausfall|nach'] : '-');
+        }
+        return implode(' ', $aus);
+    };
+    $basis = $start + 86400 * 5;
+    $pruef('nachholen genau einmal', $lauf(array(array(0, 2), array(1, 1), array(5, 0), array(20, 2), array(21, 1), array(59, 1), array(60, 1), array(61, 1), array(200, 1), array(201, 0)), $basis),
+           '/ . . /SPERRE . . m/ . . .');
+    $basis += 86400 * 5;
+    $pruef('nachholen nur solange es anhaelt', $lauf(array(array(0, 2), array(5, 0), array(20, 2), array(30, 0), array(61, 1), array(70, 2), array(71, 1)), $basis), '/ . /SPERRE . . / .');
+    $basis += 86400 * 5;
+    $ar(($basis - $start) / 60 + 1);
+    $pruef('nachholen je weg', $lauf(array(array(0, 2), array(5, 0), array(20, 2), array(30, 1), array(31, 1), array(32, 1), array(60, 1), array(61, 1)), $basis), '/ . /SPERRE . a- . m/ .');
+    $ar(-120);
+    meld_stand_aendern(function ($st) use ($start) {
+        return array(array('o' => array('ausfall|weg' => 'm', 'ausfall|da' => 'm'), 'z' => array('ausfall|da' => $start - 7200, 'ausfall|nach' => $start - 7200)) + $st, null);
+    }, array('ordner' => $daten));
+    meld_nachholen('ausfall|nach', 1, $start, $daten, $sperren);
+    $nst = json_decode((string) file_get_contents($daten . '/meldung_stand.json'), true);
+    $pruef('nachholen vergisst Entferntes', isset($nst['o']) ? $nst['o'] : null, array('ausfall|da' => 'm'));
+    meld_nachholen('ausfall|da', 0, $start, $daten, $sperren);
+    $pruef('nachholen raeumt auf', array(strpos((string) file_get_contents($daten . '/meldung_stand.json'), '"o":'), meld_nachholen('x', 2, $uhr, $daten . '/fehlt', $sperren)), array(false, ''));
+    $uhr = $basis + 86400;
+    $r = array();
+    foreach (array(0, 4, 5) as $m) {
+        $uhr = $basis + 86400 + $m * 60;
+        $r[] = meld_regel_senden(array(array('schluessel' => 'ausfall|max', 'text' => 'Rauch.', 'sperre_max' => 5)), $bl, $k)['einzeln']['ausfall|max'];
+    }
+    $nl = function ($s, $stand, $z) use (&$uhr, $daten, $sperren) { $uhr = $z; return meld_nachholen($s, $stand, $z, $daten, $sperren); };
+    $ns = function ($s) use ($bl, $k) { return meld_regel_senden(array(array('schluessel' => $s, 'text' => 'Weg.', 'weg' => 'm')), $bl, $k)['q']['lage']; };
+    $basis += 86400 * 5;
+    $rn = array($nl('ausfall|rand', 2, $basis));
+    $uhr += 2;
+    $ns('ausfall|rand');
+    $rn[] = $nl('ausfall|rand', 2, $basis + 3600);
+    $uhr += 2;
+    $ns('ausfall|rand');
+    foreach (array(3660, 7201, 7300) as $z) { $rn[] = $nl('ausfall|rand', 1, $basis + $z); }
+    $pruef('nachholen nicht doppelt', $rn, array('', '', '', '', ''));
+    $basis += 86400 * 5;
+    foreach (array('b1', 'b2') as $x) { $nl('ausfall|' . $x, 2, $basis); $ns('ausfall|' . $x); }
+    foreach (array('b1', 'b2') as $x) { $nl('ausfall|' . $x, 2, $basis + 1200); }
+    $pruef('nachholen nach langer Auszeit', array($nl('ausfall|b1', 1, $basis + 300000), $nl('ausfall|b2', 1, $basis + 300000)), array('m', 'm'));
+    $basis += 86400 * 5;
+    $antwort = false;
+    $rn = array($nl('ausfall|br', 2, $basis), $ns('ausfall|br'), $nl('ausfall|br', 1, $basis + 60), $nl('ausfall|br', 1, $basis + 300));
+    $antwort = 'angenommen';
+    $rn[] = $ns('ausfall|br');
+    $rn[] = $nl('ausfall|br', 1, $basis + 360);
+    $pruef('nachholen nach Broker-Ausfall', $rn, array('', 'kein_broker', '', 'm', 'angenommen', ''));
+    // Die Antwort blieb aus, derselbe Auftrag kommt mit der Zeit des ersten Versuchs noch einmal
+    $basis += 86400 * 5;
+    $antwort = false;
+    $rn = array($nl('ausfall|nv', 2, $basis), $ns('ausfall|nv'), $nl('ausfall|nv', 2, $basis));
+    $antwort = 'angenommen';
+    $rn[] = $nl('ausfall|nv', 1, $basis + 360);
+    $nl('ausfall|nv', 0, $basis + 420);
+    $pruef('nachholen bei wiederholtem Auftrag', $rn, array('', 'kein_broker', '', 'm'));
+    // Zwei Geraete: das eine laengst gemeldet, das andere faellt aus, waehrend der Broker fehlt
+    $basis += 86400 * 5;
+    $nl('ausfall|z1', 2, $basis);
+    $ns('ausfall|z1');
+    $antwort = false;
+    $rn = array($nl('ausfall|z2', 2, $basis + 7200), $ns('ausfall|z2'));
+    $antwort = 'angenommen';
+    foreach (array(7260, 7560) as $z) { $rn[] = $nl('ausfall|z1', 1, $basis + $z); $rn[] = $nl('ausfall|z2', 1, $basis + $z); }
+    $pruef('nachholen neben einer alten Stoerung', $rn, array('', 'kein_broker', '', '', '', 'm'));
+    // Entwarnung ohne Broker: $ne legt sie, $ng zaehlt, was seit dem letzten Blick hinausging
+    $ne = function ($s) use ($bl, $k) { return meld_regel_senden(array(array('schluessel' => 'wieder|' . $s, 'text' => $s . ' wieder da.', 'nur_nach' => $s, 'weg' => 'm')), $bl, $k)['q']['lage']; };
+    $ng = function () use (&$gesendet) { $x = array_map(function ($g) { return json_decode($g[1], true)['text']; }, $gesendet); $gesendet = array(); return $x; };
+    $schalter = array('aus' => array('ein' => 0) + $bl, 'haken' => array('haken' => array('ausfall' => 0, 'wieder' => 0) + $bl['haken']) + $bl, 'an' => $bl);
+    $ow = function () use ($daten) { $st = json_decode((string) file_get_contents($daten . '/meldung_stand.json'), true); return array(isset($st['o']) ? $st['o'] : null, isset($st['w'])); };
+    $offen = function ($s, $stand, $z, $b = null) use (&$uhr, $daten, $k) { $uhr = $z; meld_entwarnen($stand > 0 ? $s : '', $z, array('ordner' => $daten, 'senden' => $k['senden'], 'block' => $b)); };
+    $rn = array();
+    foreach (array('spaeter', 'wieder', 'alt', 'aus', 'haken', 'an') as $fall) {
+        $basis += 86400 * 5;
+        $s = 'ausfall|' . $fall;
+        $antwort = 'angenommen';
+        $nl($s, 2, $basis);
+        $ns($s);
+        $nl($s, 0, $basis + 600);
+        $antwort = false;
+        $lage = $ne($s);
+        $ng();
+        $offen('', 0, $basis + 660);     // noch zu frueh
+        $offen('', 0, $basis + 900);     // vergeblich
+        $vergeblich = count($ng());
+        $antwort = 'angenommen';
+        if ($fall === 'wieder') { $offen($s, 2, $basis + 1000); }
+        if (isset($schalter[$fall])) { $offen('', 0, $basis + 1000, $schalter[$fall]); }
+        $offen('', 0, $basis + ($fall === 'alt' ? 90000 : 1200));
+        $offen('', 0, $basis + ($fall === 'alt' ? 90300 : 1500));
+        $rn[] = array($lage, $vergeblich, $ng(), $ow());
+    }
+    $leer = array(null, false);
+    $pruef('entwarnung nach Broker-Ausfall', $rn, array(array('kein_broker', 1, array('ausfall|spaeter wieder da.'), $leer),
+        array('kein_broker', 1, array(), $leer), array('kein_broker', 1, array(), $leer), array('kein_broker', 1, array(), $leer),
+        array('kein_broker', 1, array(), $leer), array('kein_broker', 1, array('ausfall|an wieder da.'), $leer)));
+    file_put_contents($daten . '/meldung_stand.json', json_encode(array('z' => array('s1' => 500), 'o' => array('s2' => 'ma@500', 's3' => 'e@500'), 'w' => array('s3' => array('t', 'x', 'a', 500)))));
+    file_put_contents($daten . '/ansage_regeln.json', json_encode(array('z' => array('s1' => 501))));
+    $pruef('seither', array(meld_seither('s1', 500, $daten, 600), meld_seither('s1', 501, $daten, 600), meld_seither('s1', 502, $daten, 600), meld_seither('s1', 0, $daten, 600), meld_seither('s1', 400, $daten, 499),
+        meld_seither('s2', 500, $daten, 600), meld_seither('s2', 501, $daten, 600), meld_seither('s3', 500, $daten, 600), meld_seither('fehlt', 1, $daten, 600)), array('ma', 'a', '', '', '', 'ma', '', 'm', ''));
+    @unlink($daten . '/meldung_stand.json');
+    // Stoerung wartet auf den Broker, dann SignalBot oder Haken aus: array(Block, zuletzt angesagt vor dem Beginn um/danach)
+    $rn = array();
+    foreach (array(array($schalter['an'], null), array($schalter['aus'], null), array($schalter['haken'], null), array($schalter['aus'], 60), array($schalter['aus'], -600)) as $x) {
+        $basis += 86400 * 5;
+        $antwort = false;
+        file_put_contents($daten . '/ansage_regeln.json', json_encode(array('z' => $x[1] === null ? new stdClass() : array('ausfall|um' => $basis + $x[1]))));
+        $sb = function () use ($daten, $x) { return array('m' => 60, 'a' => 30, 'ordner' => $daten, 'block' => $x[0]); };
+        $nl('ausfall|um', 2, $basis);
+        $ns('ausfall|um');
+        $r1 = array();
+        foreach (array(300, 360, 1500) as $z) { $r1[] = meld_nachholen('ausfall|um', 1, $basis + $z, $daten, $sb); }
+        $rn[] = $r1;
+        $nl('ausfall|um', 0, $basis + 1600);
+    }
+    @unlink($daten . '/ansage_regeln.json');
+    $antwort = 'angenommen';
+    $pruef('wartende Stoerung geht auf die Ansage ueber', $rn, array(array('m', '', ''), array('a', '', ''), array('a', '', ''), array('', '', ''), array('', '', 'a')));
+    // Die Ansage wartet auf das Ende ihrer Sperre, dann ist sie aus: array(Ansage zu hoeren, Block, Haken im Schluessel)
+    $rn = array();
+    foreach (array(array(true, 'an', 'ausfall|ax'), array(false, 'an', 'ausfall|ax'), array(false, 'aus', 'ausfall|ax'), array(false, 'an', 'fremd|ax')) as $x) {
+        $basis += 86400 * 5;
+        file_put_contents($daten . '/meldung_stand.json', json_encode(array('o' => array($x[2] => 'a@' . $basis))));
+        file_put_contents($daten . '/ansage_regeln.json', json_encode(array('z' => array($x[2] => $basis - 60))));
+        $sb = function () use ($daten, $x, $schalter) {
+            return array('m' => 60, 'a' => 30, 'ordner' => $daten, 'block' => $schalter[$x[1]], 'ansage' => $x[0], 'anlass' => 'ausfall');
+        };
+        $rn[] = array(meld_nachholen($x[2], 1, $basis + 300, $daten, $sb), meld_nachholen($x[2], 1, $basis + 1800, $daten, $sb));
+    }
+    $pruef('wartende Stoerung geht auf SignalBot ueber', $rn, array(array('', 'a'), array('m', ''), array('', 'a'), array('m', '')));
+    // Ohne Broker gesprochen, eine Stunde spaeter SignalBot aus: keine zweite Ansage; die naechste Stoerung zaehlt neu
+    $basis += 86400 * 5;
+    @unlink($daten . '/meldung_stand.json');
+    file_put_contents($daten . '/ansage_regeln.json', json_encode(array('z' => array('ausfall|sb' => $basis + 5))));
+    $antwort = false;
+    $sb = array('an' => null, 'aus' => null);
+    foreach (array_keys($sb) as $x) {
+        $sb[$x] = function () use ($daten, $x, $schalter) { return array('m' => 60, 'a' => 30, 'ordner' => $daten, 'block' => $schalter[$x]); };
+    }
+    $rn = array($nl('ausfall|sb', 2, $basis), $ns('ausfall|sb'));
+    for ($z = 300; $z <= 3600; $z += 300) {
+        $uhr = $basis + $z;
+        if (meld_nachholen('ausfall|sb', 1, $uhr, $daten, $sb['an']) === 'm') { $rn[1] = $ns('ausfall|sb'); }
+    }
+    $rn[] = meld_nachholen('ausfall|sb', 1, $basis + 3660, $daten, $sb['aus']);
+    $rn[] = strpos((string) file_get_contents($daten . '/meldung_stand.json'), '"s":');
+    $antwort = 'angenommen';
+    $pruef('nach Versuchen ohne Broker nicht noch einmal ansagen', $rn, array('', 'kein_broker', '', false));
+    // Die Entwarnung wartet auf den Broker, die Stoerung kommt in der Sperre wieder und endet: eine Entwarnung steht aus
+    $basis += 86400 * 5;
+    $nl('ausfall|ew', 2, $basis);
+    $ns('ausfall|ew');
+    $antwort = false;
+    $uhr = $basis + 600;
+    $rn = array($ne('ausfall|ew'));
+    $nl('ausfall|ew', 2, $basis + 660);
+    $rn[] = $offen('ausfall|ew', 2, $basis + 660);
+    $rn[] = meld_regel_senden(array(array('schluessel' => 'ausfall|ew', 'text' => 'Weg.', 'weg' => 'm')), $bl, $k)['einzeln']['ausfall|ew'];
+    $antwort = 'angenommen';
+    $nl('ausfall|ew', 0, $basis + 1200);
+    $rn[] = $ne('ausfall|ew');
+    $pruef('Entwarnung nach kurzer Rueckkehr der Stoerung', $rn, array('kein_broker', null, 'SPERRE', 'angenommen'));
+    $pruef('Entwarnung neben wartender Stoerung', meld_entwarnung_merken(array('o' => array('x' => 'm@5')), array('x' => array('t', 'T', 'ausfall', 5)), 9),
+           array('o' => array('x' => 'm@5'), 'g' => array('x' => 1), 'n' => 9));
+    file_put_contents($daten . '/meldung_stand.json', json_encode(array('z' => array('ausfall|1' => 5, 'ausfall|2' => 6, 'ausfall|3' => 7, 'aus|2|x' => 8, 'plugin' => 9),
+        'o' => array('ausfall|2' => 'm@5'), 's' => array('ausfall|2' => 4))));
+    meld_umziehen(array(1 => 'A', 2 => 'B', 3 => 'C'), array(1 => 'B', 2 => 'C'), array('ordner' => $daten));
+    $pruef('Meldestand zieht mit dem Geraet um', json_decode((string) file_get_contents($daten . '/meldung_stand.json'), true),
+           array('z' => array('ausfall|1' => 6, 'ausfall|2' => 7, 'aus|1|x' => 8, 'plugin' => 9), 'o' => array('ausfall|1' => 'm@5'), 's' => array('ausfall|1' => 4)));
+    foreach (array('meldung_stand.json', 'ansage_regeln.json') as $x) { @unlink($daten . '/' . $x); }
+    // Benachrichtigung: der Webserver nimmt sie nicht an, dann wieder; einmal bleibt nur die Antwort aus
+    $web = 'Connection refused';
+    $gelegt = array();
+    $gl = function ($text, $o) use (&$web, &$gelegt) {
+        $erg = meld_glocke($text === null ? null : array('MESSAGE' => $text), $o, '', function ($e) use (&$web, &$gelegt) {
+            if ($web !== '') { trigger_error('file_get_contents(http://localhost/ajax-notification-handler.cgi): failed to open stream: ' . $web, E_USER_WARNING); }
+            if ($web === '' || $web === 'HTTP request failed! ') { $gelegt[] = $e['MESSAGE']; }
+        });
+        return array($erg, implode(' ', $gelegt), $o !== '' && is_file($o . '/glocke_warte.json'));
+    };
+    $rn = array($gl('A', ''), $gl('A', $daten), $gl('B', $daten), $gl(null, $daten));
+    $web = 'HTTP request failed! HTTP/1.1 503 Service Unavailable';
+    $rn[] = $gl(null, $daten);
+    $web = '';
+    $rn[] = $gl(null, $daten);
+    $rn[] = $gl('C', '');
+    $web = 'HTTP request failed! ';
+    $rn[] = $gl('D', $daten);
+    $pruef('glocke', $rn, array(array(false, '', false), array(true, '', true), array(true, '', true), array(true, '', true), array(true, '', true),
+           array(true, 'A B', false), array(true, 'A B C', false), array(true, 'A B C D', false)));
+    $merk = isset($GLOBALS['lbpplugindir']) ? $GLOBALS['lbpplugindir'] : null;
+    $rn = array();
+    foreach (array(null, 'anderes') as $x) {
+        $GLOBALS['lbpplugindir'] = $x;
+        meld_glocke(array('PACKAGE' => 'probe'), '', '', function () use (&$rn) { $rn[] = $GLOBALS['lbpplugindir']; });
+        $rn[] = isset($GLOBALS['lbpplugindir']) ? $GLOBALS['lbpplugindir'] : '';
+    }
+    $GLOBALS['lbpplugindir'] = $merk;
+    $pruef('glocke plugin', $rn, array('probe', '', 'anderes', 'anderes'));
+    $rn = array();
+    $gw = $daten . '/glocke_warte.json';
+    $zwei = function ($e) use (&$rn, $gw, $daten, &$zwei) {     // waehrend A hinausgeht, laeuft ein zweiter Lauf
+        $rn[] = $e['MESSAGE'] . ' ' . ini_get('default_socket_timeout') . ' ' . substr_count(meld_merker_lesen($gw), 'MESSAGE');
+        if ($e['MESSAGE'] === 'A') { meld_glocke(null, $daten, '', $zwei); }
+    };
+    foreach (array('A', 'B', 'C') as $x) { meld_glocke(array('MESSAGE' => $x), $daten, '', 'gibt_es_nicht'); }
+    $vor = ini_get('default_socket_timeout');
+    $rn[] = array(meld_glocke(null, $daten, '', $zwei), is_file($gw), ini_get('default_socket_timeout') === $vor);
+    $pruef('glocke zwei Laeufe zugleich', $rn, array('A 8 2', 'B 8 1', 'C 8 0', array(true, false, true)));
+    $wirft = function () { throw new Exception('Cannot read general.json'); };
+    $rn = array(meld_glocke(array('MESSAGE' => 'A'), '', '', $wirft), meld_glocke(array('MESSAGE' => 'B'), $daten, '', $wirft), meld_glocke(null, $daten, '', $wirft),
+                meld_merker_lesen($gw));
+    $pruef('glocke wirft', $rn, array(false, true, true, '[{"MESSAGE":"B"}]'));
+    meld_merker_schreiben($gw, '');
+    $rn = array();
+    $pruef('glocke ohne Ordner', array(meld_glocke(array('MESSAGE' => 'A'), $daten . '/fehlt', '', function ($e) use (&$rn) { $rn[] = $e['MESSAGE']; }), $rn,
+           is_file(meld_merker_ersatz($daten . '/fehlt/glocke_warte.json'))), array(true, array('A'), false));
+    $pruef('sperre hoechstens', $r, array('', 'SPERRE', ''));
+    $pruef('weg ansage', meld_regel_senden(array($en + array('weg' => 'a')), $bl, $k)['regel'], 'KEIN_TEXT');
+    $pruef('warteliste weg', array($w(array($st + array('weg' => 'm'), $wi)), $w(array($st, $st + array('weg' => 'm')))), array('wieder|aus|a2', 'aus|a1 aus|a1'));
+    $ff = $daten . '/flanke.json';
+    file_put_contents($ff, json_encode(array('a' => array('z' => 1, 's' => 5, 'g' => 1), 'b' => array('z' => 0, 's' => 7, 'g' => 0))));
+    $pruef('flanken still', array(meld_flanken_still($ff, 2000), json_decode((string) file_get_contents($ff), true), meld_flanken_still($ff, 3000), meld_flanken_still($ff . 'x')),
+           array(1, array('a' => array('z' => 0, 's' => 2000, 'g' => 0), 'b' => array('z' => 0, 's' => 7, 'g' => 0)), 0, 0));
+    foreach (array('meldung_stand.json', 'meldung_letzte.json', 'ansage_regeln.json', 'flanke.json') as $x) { @unlink($daten . '/' . $x); }
     @rmdir($daten); @rmdir($dir . '/data/plugins'); @rmdir($dir . '/data'); @rmdir($dir);
     return array($n, $fehl);
 }

@@ -1952,6 +1952,7 @@ function mi_dienst($was)
      * benutzt; "stop" bekommt sie nicht, dort gibt es nichts zu starten. */
     $vorsatz = ($was === 'stop') ? '' : 'MI_START_TROTZ_WILLE=1 ';
     @exec($vorsatz . escapeshellarg($d) . ' ' . escapeshellarg($was) . ' 2>&1', $aus, $code);
+    if ($was === 'stop' && (int) $code === 0) { mi_ansage_still(); }
     return ((int) $code === 0) ? '' : 'fehlgeschlagen';
 }
 
@@ -3305,6 +3306,14 @@ function mi_ansage_anlass_an($a, $cfg = null)
     return mi_ansage_anlass_sprache($a, $cfg) || meld_anlass_an(mi_meld_block($cfg), (string) $a);
 }
 
+/** Kaeme eine Meldung dieses Anlasses jetzt irgendwo an? */
+function mi_ansage_hoerbar($a, $cfg = null)
+{
+    if ($cfg === null) { $cfg = mi_ansage_cfg(); }
+    return meld_anlass_an(mi_meld_block($cfg), (string) $a)
+        || (mi_ansage_anlass_sprache($a, $cfg) && ansage_hoerbar(mi_tts($cfg), mi_ansage_regeln($cfg), mi_ansage_k()));
+}
+
 /** Ist der Haken dieses Anlasses fuer die ANSAGE gesetzt? (bis 4.5.34 hiess das mi_ansage_anlass_an()) */
 function mi_ansage_anlass_sprache($a, $cfg = null)
 {
@@ -3434,25 +3443,18 @@ function mi_ansage_warte($fn)
 {
     $d = mi_paths()['datadir'];
     if (!is_dir($d)) { @mkdir($d, 0775, true); }
-    $f = $d . '/ansage_warte.json';
-    $h = @fopen($f, 'c+');
-    if ($h === false) { return null; }
-    if (!flock($h, LOCK_EX)) { fclose($h); return null; }
+    $h = meld_auf($d . '/ansage_warte.json');
+    if ($h === null) { return null; }
     $alt = json_decode((string) stream_get_contents($h), true);
     list($neu, $erg) = call_user_func($fn, is_array($alt) ? $alt : array());
-    rewind($h);
-    ftruncate($h, 0);
-    fwrite($h, (string) json_encode($neu));
-    fflush($h);
-    flock($h, LOCK_UN);
+    meld_fuellen($h, $neu);
     fclose($h);
-    @chmod($f, 0600);
     return $erg;
 }
 
 /**
  * Anlaesse hinlegen und den Sender starten; wartet auf nichts. $l: Eintraege fuer ansage_regel_sprechen() (schluessel, text, dringend,
- * sperre_min, nur_nach). Die Schale schliesst vor dem exec jede Deskriptor-Nummer ueber 2, sonst erbte der Sender die Sperren des Rufers.
+ * sperre_min, nur_nach). Wartet die Stoerung noch, deren Ende hier kommt, entfallen beide. Die Schale schliesst vor dem exec jede Deskriptor-Nummer ueber 2, sonst erbte der Sender die Sperren des Rufers.
  */
 function mi_ansage_legen(array $l, $jetzt = null)
 {
@@ -3542,11 +3544,11 @@ function mi_ansage_direkt($text, array $e = array(), $tts = null)
  * Der Sender: eigene Sperre, nimmt die Warteliste und spricht nach den Regeln. "aus" und "kein Ziel eingerichtet" hinterlassen keine Zeile;
  * ein gescheitertes Ziel genau eine je Aenderung (ab Werk EIN darf kein Protokoll vollaufen). Text und Token stehen nie im Protokoll.
  */
-function mi_ansage_senden($jetzt = null)
+function mi_ansage_senden($jetzt = null, $noch = 20)
 {
     $d = mi_paths()['datadir'];
     if (!is_dir($d)) { @mkdir($d, 0775, true); }
-    $fh = @fopen($d . '/ansage_senden.lock', 'c');
+    $fh = @fopen(meld_ort($d . '/ansage_senden.lock'), 'c');
     if ($fh === false || !flock($fh, LOCK_EX | LOCK_NB)) { return 'laeuft'; }
     $erg = 'nichts';
     $l = mi_ansage_warte(function ($alt) { return array(array(), $alt); });
@@ -3555,6 +3557,7 @@ function mi_ansage_senden($jetzt = null)
     foreach (is_array($l) ? $l : array() as $e) {
         if (is_array($e) && isset($e['zeit']) && $jetzt - (int) $e['zeit'] <= MI_ANSAGE_HOECHSTALTER) { $frisch[] = $e; }
     }
+    $frisch = meld_ueberholt($frisch);
     if ($frisch) {
         $conf = mi_ansage_cfg();
         mi_ansage_token_pflegen($conf);
@@ -3568,69 +3571,85 @@ function mi_ansage_senden($jetzt = null)
             $lage = $a['r']['stand'] === 1 ? 'gesprochen' : ansage_kurz($a['r']);
             if ($a['r']['stand'] === 1 || (string) @file_get_contents($merk) !== $lage) { mi_ansage_zeile('Ansage: ' . ansage_regel_kurz($a)); }
             @file_put_contents($merk, $lage);
-        } elseif ($a['regel'] !== 'AUS' && $a['regel'] !== 'KEIN_ZIEL') {
+        } elseif (!in_array($a['regel'], array('AUS', 'KEIN_ZIEL', 'KEIN_TEXT'), true)) {     // KEIN_TEXT: alles war nur fuer SignalBot
             mi_ansage_zeile('Ansage entfaellt: ' . ansage_regel_kurz($a));
         }
     }
     flock($fh, LOCK_UN);
     fclose($fh);
+    // was waehrend des Sendens dazukam, traf auf die Sperre
+    if ($noch > 0 && mi_ansage_warte(function ($alt) { return array($alt, count($alt)); })) { mi_ansage_senden($jetzt, $noch - 1); }
     return $erg;
 }
 
 /**
  * Die Flanke eines Anlasses (4.5.19). Merker <Daten>/ansage_flanke.json, unter Dateisperre; er ueberlebt einen Neustart des Dienstes.
  * Der erste Lauf schweigt: Was schon gestoert war, als die Linie zum ersten Mal hinsah, sagt sie nicht an und meldet auch keine Rueckkehr.
- * Nur der Eintritt spricht, nach $frist Sekunden Dauer; die Rueckkehr nur, wenn der Eintritt gesprochen hat. Ein abgewaehlter Haken laeuft mit: Einschalten sagt nichts Altes an.
+ * Nur der Eintritt spricht, nach $frist Sekunden Dauer; die Rueckkehr nur, wenn der Eintritt gesprochen hat. Ein abgewaehlter Haken setzt still zurueck: Was beim Einschalten noch gestoert ist, kommt nach der Frist einmal.
  * $name: der Name, den der Nutzer vergeben hat, nur im Satz, nie im Protokoll; Kennungen, Adressen und Seriennummern gehoeren nicht hierher.
- * Rueckgabe: nichts, erster_lauf, aus, oder das Ergebnis von <px>_ansage_legen().
+ * Rueckgabe: nichts, erster_lauf oder das Ergebnis von <px>_ansage_legen().
  */
-function mi_ansage_flanke($anlass, $gestoert, $name = '', $frist = 0, $jetzt = null)
+function mi_ansage_flanke($anlass, $gestoert, $name = '', $frist = 0, $jetzt = null, $luecke = 600, $ab = 0, $satz = '')
 {
     $l = array('ausfall' => array('ausfall', 'SATZ_AUSFALL', 'SATZ_WIEDER', 0), 'fehler' => array('fehler', 'SATZ_FEHLER', 'SATZ_BEHOBEN', 0));
     if (!isset($l[$anlass])) { return 'unbekannt'; }
+    if (!function_exists('meld_flanke')) { return 'nichts'; }
     $jetzt = $jetzt === null ? time() : (int) $jetzt;
-    $name = trim((string) preg_replace('/[^\p{L}\p{N} .,:!?\-]/u', ' ', (string) $name));
-    $sch = $anlass . ($name !== '' ? '|' . substr(md5($name), 0, 8) : '');
+    $roh = trim((string) $name);     // der Merker haengt am ganzen Namen, nur der Satz am gesprochenen
+    $name = trim((string) preg_replace('/[^\p{L}\p{N} .,:!?\-]/u', ' ', $roh));
+    $sch = $anlass . ($roh !== '' ? '|' . substr(md5($roh), 0, 8) : '');
     $d = mi_paths()['datadir'];
     if (!is_dir($d)) { @mkdir($d, 0775, true); }
-    $h = @fopen($d . '/ansage_flanke.json', 'c+');
-    if ($h === false) { return 'nichts'; }
-    if (!flock($h, LOCK_EX)) { fclose($h); return 'nichts'; }
+    $da = is_file($d . '/ansage_flanke.json') || is_file(meld_merker_ersatz($d . '/ansage_flanke.json'));
+    $h = meld_auf($d . '/ansage_flanke.json');
+    if ($h === null) { return 'nichts'; }
     $m = json_decode((string) stream_get_contents($h), true);
     $m = is_array($m) ? $m : array();
     $e = (isset($m[$sch]) && is_array($m[$sch]) && isset($m[$sch]['z'], $m[$sch]['s'], $m[$sch]['g'])) ? $m[$sch] : null;
-    $neu = $gestoert ? 1 : 0;
-    $tat = 'nichts';
-    if ($e === null) {
-        $e = array('z' => $neu, 's' => $jetzt, 'g' => $neu ? 2 : 0);
-        $tat = 'erster_lauf';
-    } elseif ($neu === 1) {
-        if ((int) $e['z'] === 0) { $e = array('z' => 1, 's' => $jetzt, 'g' => 0); }
-        if ((int) $e['g'] === 0 && $jetzt - (int) $e['s'] >= (int) $frist) {
-            if (mi_ansage_anlass_an($l[$anlass][0])) { $e['g'] = 1; $tat = 'stoerung'; } else { $e['g'] = 2; $tat = 'aus'; }
-        }
-    } elseif ((int) $e['z'] === 1) {
-        if ((int) $e['g'] === 1) { $tat = $l[$anlass][2] !== '' ? 'wieder' : 'nichts'; }
-        $e = array('z' => 0, 's' => $jetzt, 'g' => 0);
-    }
+    if ($e === null && $da) { $e = array('z' => 0, 's' => $jetzt, 'g' => 0); }     // nur der allererste Lauf der Linie schweigt
+    $a = $l[$anlass][0];
+    $seit = !$gestoert ? 0 : (!empty($m[$sch]['b']) ? min($jetzt, (int) $m[$sch]['b']) : ($e !== null && (int) $e['z'] === 1 ? (int) $e['s'] : $jetzt));
+    if ($gestoert && !mi_ansage_hoerbar($a) && !($e !== null && (int) $e['g'] === 1 && mi_ansage_anlass_an($a)
+            && ansage_gesprochen($sch, $e['s'], mi_tts(mi_ansage_cfg()), mi_ansage_k()))) { $gestoert = null; }     // ohne Weg still zurueck, ausser sie ist schon angesagt
+    list($e, $tat) = meld_flanke($e, $gestoert, $frist, $jetzt, $luecke, $ab);
+    unset($e['b']);
+    if ($seit > 0) { $e['b'] = $seit; }     // gestoert seit, auch wenn es niemand hoert: fuer den Healthcheck
+    if ($tat === 'wieder' && $l[$anlass][2] === '') { $tat = 'nichts'; }
     if (!isset($m[$sch]) || $m[$sch] !== $e) {     // nur bei einer Aenderung schreiben: Dienste rufen das im Takt
         $m[$sch] = $e;
-        rewind($h);
-        ftruncate($h, 0);
-        fwrite($h, (string) json_encode($m));
-        fflush($h);
+        meld_fuellen($h, $m);
     }
-    flock($h, LOCK_UN);
     fclose($h);
-    @chmod($d . '/ansage_flanke.json', 0600);
+    $weg = mi_meld_nachholen($sch, $tat === 'stoerung' ? 2 : ((int) $e['z'] === 1 && (int) $e['g'] === 1 ? 1 : 0), $jetzt);
+    if ($weg !== '') { $tat = 'stoerung'; }
     if ($tat !== 'stoerung' && $tat !== 'wieder') { return $tat; }
-    $satz = mi_t('ANSAGEPLUGIN.' . ($tat === 'stoerung' ? $l[$anlass][1] : $l[$anlass][2]));
+    $satz = mi_t('ANSAGEPLUGIN.' . ($tat !== 'stoerung' ? $l[$anlass][2] : ($satz !== '' ? $satz : $l[$anlass][1])));
     if (strpos($satz, '%s') !== false) { $satz = sprintf($satz, $name); }
     $ein = array('schluessel' => $tat === 'stoerung' ? $sch : 'wieder|' . $sch, 'text' => $satz);
     if ($tat === 'wieder') { $ein['nur_nach'] = $sch; }
+    if ($weg !== '') { $ein['weg'] = $weg; }
     if ($tat === 'stoerung' && $l[$anlass][3]) { $ein['dringend'] = true; }
     mi_ansage_token_pflegen();
     return mi_ansage_legen(array($ein));
+}
+
+/** Dienst angehalten: alle Flanken still zuruecksetzen. */
+function mi_ansage_still()
+{
+    return function_exists('meld_flanken_still') ? meld_flanken_still(mi_paths()['datadir'] . '/ansage_flanke.json') : 0;
+}
+
+/** Fiel eine Stoerung in die Sperre und haelt sie an: die Wege, auf denen sie jetzt noch einmal zu legen ist (meld_nachholen()). */
+function mi_meld_nachholen($s, $stand, $jetzt)
+{
+    if (!function_exists('meld_nachholen')) { return ''; }
+    $d = mi_paths()['datadir'];
+    return meld_nachholen($s, $stand, $jetzt, $d, function () use ($d, $s) {
+        $c = mi_ansage_cfg();
+        $a = (string) strtok($s, '|:');
+        return array('block' => mi_meld_block($c), 'm' => mi_meld_block($c)['sperre_min'], 'a' => mi_ansage_regeln($c)['sperre_min'], 'ordner' => $d,
+            'ansage' => mi_ansage_anlass_sprache($a, $c) && ansage_hoerbar(mi_tts($c), mi_ansage_regeln($c), mi_ansage_k()));
+    });
 }
 
 /** Eine Protokollzeile der Sprachansagen. */

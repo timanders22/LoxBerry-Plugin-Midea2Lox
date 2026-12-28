@@ -345,7 +345,7 @@ if (PHP_SAPI !== 'cli') {
 
 if (!defined('ANSAGE_FASSUNG')) {
 
-define('ANSAGE_FASSUNG', '1.5.2');
+define('ANSAGE_FASSUNG', '1.5.3');
 
 /** Ab dieser Fassung nimmt das Plugin Dashboard Ansagen an (seit 1.4.0). */
 define('ANSAGE_TAFEL_MIN', '0.9.40');
@@ -1012,8 +1012,18 @@ function ansage_plugin_ordner($modus, $home = null)
     $h = ansage_lbhome($home);
     $db = $h !== '' ? $h . '/data/system/plugindatabase.json' : '';
     if ($db === '' || !is_file($db)) { return $fest; }
-    $roh = @file_get_contents($db);
-    return ansage_plugin_ordner_aus($roh === false ? '' : $roh, $namen, $fest);
+    return ansage_db_merken($db, 'ordner ' . $modus, function ($roh) use ($namen, $fest) { return ansage_plugin_ordner_aus($roh, $namen, $fest); });
+}
+
+/** $fn(Inhalt der Plugin-Datenbank), gemerkt je $was, solange sich die Datei nicht aendert: Dienste fragen das im Takt. */
+function ansage_db_merken($db, $was, $fn)
+{
+    static $m = array();
+    clearstatcache(true, $db);
+    $s = array(@fileinode($db), @filemtime($db), @filesize($db));
+    if (!isset($m[$db]) || $m[$db][0] !== $s || time() - (int) $s[1] < 3) { $m[$db] = array($s, array()); }     // zwei Aenderungen in derselben Sekunde
+    if (!array_key_exists($was, $m[$db][1])) { $m[$db][1][$was] = $fn((string) @file_get_contents($db)); }
+    return $m[$db][1][$was];
 }
 
 /**
@@ -1062,8 +1072,7 @@ function ansage_plugin_da($modus, $home = null)
     $h = ansage_lbhome($home);
     $db = $h !== '' ? $h . '/data/system/plugindatabase.json' : '';
     if ($db === '' || !is_file($db)) { return null; }
-    $roh = @file_get_contents($db);
-    return ansage_plugin_da_aus($roh === false ? '' : $roh, $tafel[$modus][0]);
+    return ansage_db_merken($db, 'da ' . $modus, function ($roh) use ($tafel, $modus) { return ansage_plugin_da_aus($roh, $tafel[$modus][0]); });
 }
 
 /**
@@ -4352,12 +4361,15 @@ function ansage_selbsttest()
                                       ansage_regel_grund($e130, $r130, array('z' => array('a:1' => $t130 - 1800)), $t130)), array('SPERRE', ''));
     $pruef('130 sperre uhr zurueck', ansage_regel_grund($e130, $r130, array('z' => array('a:1' => $t130 + 60)), $t130), '');
     $pruef('130 sperre null', ansage_regel_grund($e130 + array('sperre_min' => 0), $r130, $st130, $t130), '');
+    $pruef('130 sperre hoechstens', array(ansage_regel_grund($e130 + array('sperre_max' => 5), $r130, array('z' => array('a:1' => $t130 - 299)), $t130),
+                                          ansage_regel_grund($e130 + array('sperre_max' => 5), $r130, array('z' => array('a:1' => $t130 - 300)), $t130)), array('SPERRE', ''));
     $pruef('130 sperre je schluessel', ansage_regel_grund(array('schluessel' => 'a:2', 'text' => 'T'), $r130, $st130, $t130), '');
     $pruef('130 grund nacht', ansage_regel_grund($e130, $r130, array(), $p130('23:00')), 'NACHTRUHE');
     $pruef('130 dringend nachts', ansage_regel_grund($e130 + array('dringend' => true), $r130, array(), $p130('23:00')), '');
     $pruef('130 dringend sperre', ansage_regel_grund($e130 + array('dringend' => true), $r130, array('z' => array('a:1' => $p130('22:59'))), $p130('23:00')), 'SPERRE');
     $pruef('130 nur nach', array(ansage_regel_grund($e130 + array('nur_nach' => 'g:1'), $r130, array(), $t130),
                                  ansage_regel_grund($e130 + array('nur_nach' => 'g:1'), $r130, array('g' => array('g:1' => 1)), $t130)), array('NUR_NACH', ''));
+    $pruef('130 entwarnung ohne sperre', ansage_regel_grund($e130 + array('nur_nach' => 'g:1'), $r130, $st130 + array('g' => array('g:1' => 1)), $t130), '');
 
     // Nachbar: was das Zielplugin ueber sich sagt
     $n130 = ansage_nachbar_aus('alexang', json_encode(array('sprechtoken' => $TOK, 'standardgeraet' => 'Flur')));
@@ -4543,6 +4555,19 @@ function ansage_selbsttest()
     list($b130, , $of130) = ansage_ziele_bereit(ansage_tts_vor_ort(array('ip' => '192.168.1.20') + $w130, $bk130), $bk130);
     $pruef('130 bereit einzelweg', array($b130['mode'], isset($b130['ziele']), $of130[0]['art'], $of130[0]['grund']),
            array('musicserver', false, 'cc4lox', 'SPRECHEN_AUS'));
+    $r130 = ansage_regeln_vorgaben();
+    $og130 = sys_get_temp_dir() . '/ansage_st_' . getmypid() . '_' . mt_rand(1000, 9999);
+    @mkdir($og130, 0700);
+    $kg130 = array('ordner' => $og130, 'jetzt' => function () { return 200000; });
+    $gs130 = array(ansage_gesprochen('a|1', 100, $w130, $kg130));
+    file_put_contents($og130 . '/ansage_regeln.json', '{"z":{"a|1":500,"a|2":500},"g":{"a|1":1,"a|3":1}}');
+    foreach (array(array('a|1', 400), array('a|1', 600), array('a|2', 400), array('a|3', 100000), array('a|3', 150000)) as $x) { $gs130[] = ansage_gesprochen($x[0], $x[1], $w130, $kg130); }
+    $gs130[] = ansage_gesprochen('a|1', 400, array('mode' => 'aus') + $w130, $kg130);
+    @unlink($og130 . '/ansage_regeln.json');
+    @rmdir($og130);
+    $pruef('gesprochen', $gs130, array(false, true, false, false, true, false, false));
+    $pruef('hoerbar', array(ansage_hoerbar($w130, $r130, $bk130), ansage_hoerbar(array('ip' => '192.168.1.20') + $w130, $r130, $bk130), ansage_hoerbar(array('mode' => 'aus') + $w130, $r130, $bk130)),
+           array(false, true, false));
     $pruef('130 ziel aus block laut', ansage_ziel_aus_block(array('mode' => 'alexang', 'alexa_geraet' => 'Flur', 'alexa_laut' => 40) + $v130),
            array('art' => 'alexang', 'wo' => 'Flur', 'laut' => 40, 'sprache' => '', 'ein' => 1));
     $pruef('130 ziel aus block ms', ansage_ziel_aus_block(array('mode' => 'musicserver', 'zones' => '3', 'volume' => 20, 'lang' => 'en') + $v130),
@@ -6802,19 +6827,40 @@ function ansage_frei_zeile(array $rg, array $lage, array $k)
  * Darf dieser Eintrag sprechen? Rein: keine Datei, kein Netz. Rueckgabe '' oder der Grund
  * (NACHTRUHE, NUR_NACH, SPERRE). Dringendes uebergeht nur die Nachtruhe; die Sperre gilt auch fuer
  * Dringendes (ein flatternder Trockenlauf spraeche sonst im Minutentakt) - wer jedes Mal sprechen muss
- * (Klingel), setzt im Eintrag 'sperre_min' => 0.
+ * (Klingel), setzt im Eintrag 'sperre_min' => 0; 'sperre_max' begrenzt die eingestellte Sperre nach oben. Eine Entwarnung ('nur_nach') folgt nur auf eine gesprochene Stoerung,
+ * deren Sperre gilt schon; sie selbst sperrt nicht.
  */
 function ansage_regel_grund(array $e, array $regeln, array $stand, $jetzt)
 {
     if (empty($e['dringend']) && ansage_nachtruhe($regeln, $jetzt)) { return 'NACHTRUHE'; }
     if (isset($e['nur_nach']) && empty($stand['g'][$e['nur_nach']])) { return 'NUR_NACH'; }
     $min = isset($e['sperre_min']) ? (int) $e['sperre_min'] : (int) $regeln['sperre_min'];
+    if (isset($e['sperre_max'])) { $min = min($min, (int) $e['sperre_max']); }
     $s = (string) $e['schluessel'];
-    if ($min > 0 && isset($stand['z'][$s]) && is_int($stand['z'][$s])) {
+    if ($min > 0 && !isset($e['nur_nach']) && isset($stand['z'][$s]) && is_int($stand['z'][$s])) {
         $d = (int) $jetzt - $stand['z'][$s];
         if ($d >= 0 && $d < $min * 60) { return 'SPERRE'; }     // eine zurueckgestellte Uhr sperrt nicht
     }
     return '';
+}
+
+/** Wurde die Stoerung $s, die seit $seit (Unix-Zeit) besteht, wirklich angesagt, und ist die Ansage seither nicht ausgeschaltet worden? */
+function ansage_gesprochen($s, $seit, array $tts, array $k)
+{
+    $m = isset($tts['mode']) && is_string($tts['mode']) ? $tts['mode'] : '';
+    if ($m === 'aus' || $m === 'audioserver' || !in_array($m, ansage_modi(), true) || !isset($k['ordner']) || !is_string($k['ordner'])) { return false; }
+    $f = $k['ordner'] . '/ansage_regeln.json';
+    $d = json_decode((string) @file_get_contents(function_exists('meld_ort') ? meld_ort($f) : $f), true);
+    $jetzt = isset($k['jetzt']) && is_callable($k['jetzt']) ? (int) call_user_func($k['jetzt']) : time();
+    return !empty($d['g'][$s]) && (isset($d['z'][$s]) ? (int) $d['z'][$s] >= (int) $seit : $jetzt - (int) $seit >= 86400);     // 'z' vergisst nach einem Tag
+}
+
+/** Spricht ueberhaupt etwas: Ausgabe nicht "aus" und mindestens ein Ziel eingerichtet? Gleiche Pruefung wie in ansage_regel_sprechen(). */
+function ansage_hoerbar(array $tts, array $regeln, array $k)
+{
+    $m = isset($tts['mode']) && is_string($tts['mode']) ? $tts['mode'] : '';
+    if ($m === 'aus' || $m === 'audioserver' || !in_array($m, ansage_modi(), true)) { return false; }
+    return ansage_ziele_bereit(ansage_tafel_einreihen(ansage_tts_vor_ort($tts, $k), $regeln, $k), $k)[0] !== null;
 }
 
 /**
@@ -6830,8 +6876,8 @@ function ansage_stand_aendern($aendern, array $k)
     $o = (isset($k['ordner']) && is_string($k['ordner'])) ? $k['ordner'] : '';
     if ($o === '' || !is_dir($o)) { return null; }
     $f = $o . '/ansage_regeln.json';
-    $h = @fopen($f, 'c+');
-    if ($h === false) { return null; }
+    $h = function_exists('meld_auf') ? meld_auf($f) : @fopen($f, 'c+');
+    if (!$h) { return null; }
     if (!flock($h, LOCK_EX)) { fclose($h); return null; }
     $roh = stream_get_contents($h);
     $d = is_string($roh) ? json_decode($roh, true) : null;
@@ -6839,7 +6885,8 @@ function ansage_stand_aendern($aendern, array $k)
     $ok = true;
     if ($neu !== null) {
         $js = json_encode($neu);
-        $ok = is_string($js) && rewind($h) && ftruncate($h, 0) && fwrite($h, $js) === strlen($js) && fflush($h);
+        $ok = function_exists('meld_fuellen') ? meld_fuellen($h, $neu)
+            : is_string($js) && rewind($h) && ftruncate($h, 0) && fwrite($h, $js) === strlen($js) && fflush($h);
     }
     flock($h, LOCK_UN);
     fclose($h);
@@ -7163,6 +7210,7 @@ function ansage_regel_sprechen(array $eintraege, array $tts, array $regeln, arra
     $gueltig = array();
     foreach ($eintraege as $e) {
         if (!is_array($e) || !isset($e['schluessel'], $e['text']) || !is_string($e['schluessel']) || !is_string($e['text'])) { continue; }
+        if (isset($e['weg']) && strpos((string) $e['weg'], 'a') === false) { continue; }     // nur fuer SignalBot
         list($st) = ansage_text_pruefen($e['text'], $block['mode']);
         if ($st === 1) { $gueltig[] = $e; }
     }
